@@ -1,15 +1,24 @@
 # src/inference_engine.py
 """Lazy-loading inference engine for all 9 Kelompok 1 BDA models."""
 from __future__ import annotations
+
+import io
 import json
+import pickle
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
+import pandas as pd
 import streamlit as st
 
 MODEL_CACHE = Path(".model_cache")
 
+
+# ---------------------------------------------------------------------------
+# Shared Helpers
+# ---------------------------------------------------------------------------
 
 def ensure_weight_file(local_path: str, secret_key: str) -> Optional[str]:
     """
@@ -27,9 +36,8 @@ def ensure_weight_file(local_path: str, secret_key: str) -> Optional[str]:
     if cached.exists():
         return str(cached)
 
-    # Try downloading
     try:
-        url = st.secrets["model_urls"][secret_key]
+        url = str(st.secrets["model_urls"][secret_key]).strip()
         if not url or "ID_FILE" in url:
             st.warning(
                 f"URL model {secret_key} belum dikonfigurasi di secrets.toml. "
@@ -47,16 +55,59 @@ def ensure_weight_file(local_path: str, secret_key: str) -> Optional[str]:
     target = str(MODEL_CACHE / local.name)
     try:
         import gdown
+        import inspect as _inspect
+
         with st.spinner(f"Mengunduh model {local.name} dari Google Drive..."):
-            gdown.download(url=url, output=target, fuzzy=True, quiet=True)
+            sig = _inspect.signature(gdown.download)
+            if "fuzzy" in sig.parameters:
+                # gdown < 5.x
+                gdown.download(url=url, output=target, fuzzy=True, quiet=True)
+            else:
+                # gdown >= 6.x: fuzzy dihapus, URL Google Drive sudah diparse otomatis
+                gdown.download(url=url, output=target, quiet=True)
+
         if Path(target).exists():
             return target
-        else:
-            st.error(f"Unduhan selesai tetapi file tidak ditemukan di {target}.")
-            return None
+        st.error(f"Unduhan selesai tetapi file tidak ditemukan di {target}.")
+        return None
     except Exception as e:
         st.error(f"Gagal mengunduh {local.name}: {e}")
         return None
+
+
+def _safe_torch_load(path: str):
+    """Load PyTorch checkpoint safely across PyTorch 2.x versions."""
+    import torch
+    torch.set_num_threads(2)
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def _unwrap_state_dict(obj: Any) -> Dict[str, Any]:
+    """Extract raw state_dict and strip optional 'module.' DataParallel prefix."""
+    sd = obj
+    if isinstance(sd, dict):
+        for k in ("model_state_dict", "state_dict"):
+            if k in sd and isinstance(sd[k], dict):
+                sd = sd[k]
+                break
+        sd = {
+            (k[7:] if k.startswith("module.") else k): v
+            for k, v in sd.items()
+        }
+    return sd
+
+
+def _load_pkl_or_joblib(path: str):
+    """Load .pkl/.joblib reliably regardless of whether saved by joblib or pickle."""
+    import joblib
+    try:
+        return joblib.load(path)
+    except Exception:
+        with open(path, "rb") as f:
+            return pickle.load(f)
 
 
 # ---------------------------------------------------------------------------
@@ -65,67 +116,136 @@ def ensure_weight_file(local_path: str, secret_key: str) -> Optional[str]:
 
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_vdisc_models():
-    import joblib, torch
+    import joblib
     artifact_path = "models/reza/vdisc_cnn_rf_artifact.joblib"
     extractor_path = "models/reza/vdisc_cnn_extractor.pt"
     if not Path(artifact_path).exists() or not Path(extractor_path).exists():
-        return None, None, None
-    bundle = joblib.load(artifact_path)
-    threshold = bundle.get("threshold", 0.2904)
-    clf = bundle.get("classifier", bundle.get("rf", bundle.get("model")))
-    le = bundle.get("label_encoder", bundle.get("le"))
+        return None, None, None, None, 500
 
-    torch.set_num_threads(2)
-    cnn_state = torch.load(extractor_path, map_location="cpu")
-    # Build a minimal CNN feature extractor from state_dict keys
-    # We load the state dict and use it via a wrapper
-    return clf, cnn_state, threshold
+    bundle = joblib.load(artifact_path)
+
+    # Cari objek Random Forest / classifier dengan predict_proba
+    clf = None
+    if isinstance(bundle, dict):
+        for k in ("rf_model", "classifier", "rf", "random_forest", "model"):
+            if k in bundle and hasattr(bundle[k], "predict_proba"):
+                clf = bundle[k]
+                break
+        if clf is None:
+            for v in bundle.values():
+                if hasattr(v, "predict_proba"):
+                    clf = v
+                    break
+    elif hasattr(bundle, "predict_proba"):
+        clf = bundle
+
+    # Cari threshold optimal & vocabulary tokenisasi
+    threshold = 0.2904
+    word2idx: Dict[str, int] = {}
+    max_len = 500
+    if isinstance(bundle, dict):
+        for tk in ("best_threshold", "optimal_threshold", "threshold"):
+            if tk in bundle and bundle[tk] is not None:
+                threshold = float(bundle[tk])
+                break
+        for vk in ("word2idx", "vocab", "token2idx", "stoi", "vocabulary"):
+            if isinstance(bundle.get(vk), dict):
+                word2idx = bundle[vk]
+                break
+        max_len = int(bundle.get("max_len", bundle.get("seq_len", 500)))
+
+    cnn_raw = _safe_torch_load(extractor_path)
+    return clf, cnn_raw, threshold, word2idx, max_len
 
 
 def infer_reza_text(code: str) -> Dict[str, Any]:
     """VDISC CNN+RF: predict vulnerability in C/C++ code."""
-    clf, cnn_state, threshold = _load_vdisc_models()
-    if clf is None:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    clf, cnn_raw, threshold, word2idx, max_len = _load_vdisc_models()
+    if clf is None or cnn_raw is None:
         return {"error": "Model files not found at models/reza/"}
 
-    # Tokenize code to character-level integer sequence
-    import torch
-    vocab = {chr(i): i for i in range(128)}
-    max_len = 500
-    tokens = [vocab.get(c, 0) for c in code[:max_len]]
-    tokens += [0] * (max_len - len(tokens))
-    x = torch.tensor([tokens], dtype=torch.float32).unsqueeze(1)  # (1, 1, max_len)
-
-    # Try to run CNN extractor from state dict
     try:
-        import torch.nn as nn
-        # Detect conv layer shape from state_dict
-        conv_keys = [k for k in cnn_state.keys() if "weight" in k and "conv" in k.lower()]
-        if conv_keys:
-            # Build minimal CNN
-            class SimpleCNNExtractor(nn.Module):
-                def __init__(self, in_ch=1, out_ch=64, kernel=5):
-                    super().__init__()
-                    self.conv = nn.Conv1d(in_ch, out_ch, kernel, padding=kernel//2)
-                    self.pool = nn.AdaptiveAvgPool1d(1)
-                def forward(self, x):
-                    return self.pool(torch.relu(self.conv(x))).squeeze(-1)
-            cnn = SimpleCNNExtractor()
-            try:
-                cnn.load_state_dict(cnn_state, strict=False)
-            except Exception:
-                pass
-            cnn.eval()
-            with torch.no_grad():
-                features = cnn(x).numpy()
+        tok_pattern = re.compile(
+            r"[A-Za-z_][A-Za-z0-9_]*|\d+|==|!=|<=|>=|->|&&|\|\||[^\s]"
+        )
+        toks = tok_pattern.findall(code)[:max_len]
+        pad_id = int(word2idx.get("<PAD>", word2idx.get("<pad>", 0))) if word2idx else 0
+        unk_id = int(word2idx.get("<UNK>", word2idx.get("<unk>", 1))) if word2idx else 1
+
+        arr = np.full((1, max_len), pad_id, dtype=np.int64)
+        if word2idx:
+            ids = [int(word2idx.get(t, unk_id)) for t in toks]
         else:
-            features = x.squeeze(1).mean(dim=-1, keepdim=True).numpy()
-    except Exception:
-        import traceback as _tb
-        features = np.random.rand(1, 64).astype(np.float32)
+            ids = [ord(c) % 128 for c in code[:max_len]]
+        arr[0, :len(ids)] = ids
+        x_ids = torch.from_numpy(arr)
 
-    # RF prediction
-    try:
+        with torch.no_grad():
+            if isinstance(cnn_raw, nn.Module):
+                cnn_raw.eval()
+                feat = cnn_raw(x_ids)
+                if isinstance(feat, (tuple, list)):
+                    feat = feat[0]
+                features = feat.detach().cpu().numpy()
+            else:
+                sd = _unwrap_state_dict(cnn_raw)
+                emb_key = next(
+                    (k for k in sd if "emb" in k.lower() and k.endswith(".weight")),
+                    None,
+                )
+                if emb_key is None:
+                    return {"error": "Embedding weight tidak ditemukan pada vdisc_cnn_extractor.pt."}
+
+                vocab_lim = sd[emb_key].shape[0]
+                x_ids = x_ids.clamp(0, vocab_lim - 1)
+                h = F.embedding(x_ids, sd[emb_key]).transpose(1, 2)  # [1, E, L]
+
+                conv_prefixes = [
+                    k[:-7] for k in sd if k.endswith(".weight") and sd[k].ndim == 3
+                ]
+                lin_prefixes = [
+                    k[:-7]
+                    for k in sd
+                    if k.endswith(".weight") and sd[k].ndim == 2 and k != emb_key
+                ]
+                expected_dim = int(getattr(clf, "n_features_in_", 0))
+
+                if len(conv_prefixes) == 1:
+                    p = conv_prefixes[0]
+                    c_out = F.relu(F.conv1d(h, sd[f"{p}.weight"], sd.get(f"{p}.bias")))
+                    feat = c_out.max(dim=2).values
+                elif len(conv_prefixes) > 1:
+                    in_chs = {sd[f"{p}.weight"].shape[1] for p in conv_prefixes}
+                    if len(in_chs) == 1 and next(iter(in_chs)) == h.shape[1]:
+                        # Parallel multi-kernel Conv1D
+                        pooled = [
+                            F.relu(F.conv1d(h, sd[f"{p}.weight"], sd.get(f"{p}.bias"))).max(dim=2).values
+                            for p in conv_prefixes
+                        ]
+                        feat = torch.cat(pooled, dim=1)
+                    else:
+                        # Sequential Conv1D
+                        cur = h
+                        for p in conv_prefixes:
+                            cur = F.relu(F.conv1d(cur, sd[f"{p}.weight"], sd.get(f"{p}.bias")))
+                        feat = cur.max(dim=2).values
+                else:
+                    feat = h.max(dim=2).values
+
+                # Terapkan Linear layer tambahan bila dimensi belum cocok dengan input RF
+                for p in lin_prefixes:
+                    if expected_dim and feat.shape[1] == expected_dim:
+                        break
+                    w = sd[f"{p}.weight"]
+                    if w.shape[1] == feat.shape[1]:
+                        feat = F.relu(F.linear(feat, w, sd.get(f"{p}.bias")))
+
+                features = feat.detach().cpu().numpy()
+
         proba = clf.predict_proba(features)[0]
         prob_vulnerable = float(proba[1]) if len(proba) > 1 else float(proba[0])
         label = "Vulnerable" if prob_vulnerable >= threshold else "Safe"
@@ -133,48 +253,129 @@ def infer_reza_text(code: str) -> Dict[str, Any]:
             "label": label,
             "probability": prob_vulnerable,
             "threshold": threshold,
-            "proba_safe": 1 - prob_vulnerable,
+            "proba_safe": 1.0 - prob_vulnerable,
             "proba_vulnerable": prob_vulnerable,
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": f"VDISC inference error: {e}"}
 
 
 # ---------------------------------------------------------------------------
-# Model 2 - Reza Document: arXiv 11-class WidemlP
+# Model 2 - Reza Document: arXiv 11-class WideMLP
 # ---------------------------------------------------------------------------
 
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_arxiv_models():
     import joblib
     artifact_path = "models/reza/arxiv_galke2022_artifact.joblib"
-    pt_path = ensure_weight_file("models/reza/arxiv_galke2022_widemlp.pt", "arxiv_widemlp_pt")
+    pt_path = ensure_weight_file(
+        "models/reza/arxiv_galke2022_widemlp.pt", "arxiv_widemlp_pt"
+    )
     if not Path(artifact_path).exists():
         return None, None
     bundle = joblib.load(artifact_path)
-    return bundle, pt_path
+    pt_obj = _safe_torch_load(pt_path) if (pt_path and Path(pt_path).exists()) else None
+    return bundle, pt_obj
 
 
 def infer_reza_document(text: str) -> Dict[str, Any]:
-    """arXiv 11-class classification."""
-    bundle, pt_path = _load_arxiv_models()
+    """arXiv 11-class classification (TF-IDF + WideMLP)."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    bundle, pt_obj = _load_arxiv_models()
     if bundle is None:
-        return {"error": "Model files not found at models/reza/"}
+        return {"error": "Model file not found at models/reza/arxiv_galke2022_artifact.joblib"}
+
     try:
-        pipeline = bundle.get("pipeline", bundle.get("model"))
         label_names = bundle.get("label_names", bundle.get("classes", []))
-        proba = pipeline.predict_proba([text])[0]
+
+        # Jalur 1: Jika bundle memuat sklearn pipeline lengkap
+        pipeline = bundle.get("pipeline", bundle.get("model"))
+        if pipeline is not None and hasattr(pipeline, "predict_proba"):
+            proba = pipeline.predict_proba([text])[0]
+        else:
+            # Jalur 2 (Utama): TF-IDF dari joblib + PyTorch WideMLP dari .pt
+            if pt_obj is None:
+                return {
+                    "error": (
+                        "Bobot WideMLP (arxiv_galke2022_widemlp.pt) belum tersedia. "
+                        "Pastikan file ada di models/reza/ atau isi URL di secrets.toml [model_urls]."
+                    )
+                }
+
+            vec = None
+            for vk in ("tfidf_vectorizer", "vectorizer", "tfidf"):
+                if vk in bundle and hasattr(bundle[vk], "transform"):
+                    vec = bundle[vk]
+                    break
+            if vec is None:
+                for v in bundle.values():
+                    if hasattr(v, "transform"):
+                        vec = v
+                        break
+            if vec is None:
+                return {"error": "TF-IDF vectorizer tidak ditemukan di arxiv_galke2022_artifact.joblib."}
+
+            xb = torch.from_numpy(vec.transform([text]).toarray().astype(np.float32))
+
+            with torch.no_grad():
+                if isinstance(pt_obj, nn.Module):
+                    pt_obj.eval()
+                    logits = pt_obj(xb)
+                else:
+                    sd = _unwrap_state_dict(pt_obj)
+                    prefixes: List[str] = []
+                    for k in sd:
+                        p = k.rsplit(".", 1)[0]
+                        if p not in prefixes:
+                            prefixes.append(p)
+                    lin_prefixes = [
+                        p for p in prefixes if f"{p}.weight" in sd and sd[f"{p}.weight"].ndim == 2
+                    ]
+                    last_lin = lin_prefixes[-1]
+
+                    x = xb
+                    pending_relu = False
+                    for p in prefixes:
+                        wk, bk = f"{p}.weight", f"{p}.bias"
+                        if wk in sd and sd[wk].ndim == 2:
+                            if pending_relu:
+                                x = F.relu(x)
+                                pending_relu = False
+                            x = F.linear(x, sd[wk], sd.get(bk))
+                            if p != last_lin:
+                                pending_relu = True
+                        elif f"{p}.running_mean" in sd:
+                            x = F.batch_norm(
+                                x,
+                                sd[f"{p}.running_mean"],
+                                sd[f"{p}.running_var"],
+                                sd.get(wk),
+                                sd.get(bk),
+                                training=False,
+                            )
+                        elif wk in sd and sd[wk].ndim == 1:
+                            x = F.layer_norm(x, sd[wk].shape, sd[wk], sd.get(bk))
+                    logits = x
+
+                proba = F.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
+
         pred_idx = int(np.argmax(proba))
-        pred_label = label_names[pred_idx] if label_names else str(pred_idx)
+        pred_label = label_names[pred_idx] if pred_idx < len(label_names) else str(pred_idx)
         top5_idx = np.argsort(proba)[::-1][:5]
-        top5 = [(label_names[i] if label_names else str(i), float(proba[i])) for i in top5_idx]
+        top5 = [
+            (label_names[i] if i < len(label_names) else str(i), float(proba[i]))
+            for i in top5_idx
+        ]
         return {
             "label": pred_label,
             "confidence": float(proba[pred_idx]),
             "top5": top5,
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": f"arXiv WideMLP inference error: {e}"}
 
 
 # ---------------------------------------------------------------------------
@@ -184,64 +385,83 @@ def infer_reza_document(text: str) -> Dict[str, Any]:
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_webscreenshots_models():
     import joblib
+    import torch
+    import torch.nn as nn
+    from torchvision.models import convnext_tiny
+
     artifact_path = "models/reza/webscreenshots_convnext_tiny_artifact.joblib"
-    pt_path = ensure_weight_file("models/reza/webscreenshots_convnext_tiny.pt", "webscreenshots_pt")
+    pt_path = ensure_weight_file(
+        "models/reza/webscreenshots_convnext_tiny.pt", "webscreenshots_pt"
+    )
     if not Path(artifact_path).exists():
         return None, None
+
     bundle = joblib.load(artifact_path)
-    return bundle, pt_path
+    label_names = bundle.get(
+        "label_names", bundle.get("classes", ["machinery", "music", "sport", "tourism"])
+    )
+
+    model = None
+    if pt_path and Path(pt_path).exists():
+        raw_obj = _safe_torch_load(pt_path)
+        if isinstance(raw_obj, nn.Module):
+            model = raw_obj
+        else:
+            sd = _unwrap_state_dict(raw_obj)
+            n_classes = len(label_names) if label_names else 4
+            model = convnext_tiny(weights=None)
+            model.classifier[2] = nn.Linear(model.classifier[2].in_features, n_classes)
+            model.load_state_dict(sd, strict=False)
+        model.eval()
+
+    return bundle, model
 
 
 def infer_reza_image(image_bytes: bytes) -> Dict[str, Any]:
-    """WebScreenshots 4-domain classification."""
+    """WebScreenshots 4-domain classification (ConvNeXt-Tiny)."""
     import torch
     from PIL import Image
-    import io
-    bundle, pt_path = _load_webscreenshots_models()
-    if bundle is None:
-        return {"error": "Model files not found at models/reza/"}
-    try:
-        label_names = bundle.get("label_names", bundle.get("classes", ["machinery", "music", "sport", "tourism"]))
-        transforms_config = bundle.get("transforms", {})
+    from torchvision import transforms
 
-        from torchvision import transforms
+    bundle, model = _load_webscreenshots_models()
+    if bundle is None:
+        return {"error": "Model file not found at models/reza/webscreenshots_convnext_tiny_artifact.joblib"}
+    if model is None:
+        return {
+            "error": (
+                "Bobot ConvNeXt-Tiny (webscreenshots_convnext_tiny.pt) belum tersedia. "
+                "Pastikan file ada di models/reza/ atau isi URL di secrets.toml [model_urls]."
+            )
+        }
+
+    try:
+        label_names = bundle.get(
+            "label_names", bundle.get("classes", ["machinery", "music", "sport", "tourism"])
+        )
         transform = transforms.Compose([
             transforms.Resize((224, 224)),
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ])
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        x = transform(img).unsqueeze(0)  # (1, 3, 224, 224)
+        x = transform(img).unsqueeze(0)
 
-        torch.set_num_threads(2)
-        # Load ConvNeXt-Tiny
-        if pt_path and Path(pt_path).exists():
-            from torchvision.models import convnext_tiny
-            n_classes = len(label_names) if label_names else 4
-            model = convnext_tiny()
-            model.classifier[2] = torch.nn.Linear(model.classifier[2].in_features, n_classes)
-            state = torch.load(pt_path, map_location="cpu")
-            if isinstance(state, dict) and "state_dict" in state:
-                state = state["state_dict"]
-            model.load_state_dict(state, strict=False)
-            model.eval()
-            with torch.no_grad():
-                logits = model(x)
-            proba = torch.softmax(logits, dim=-1).squeeze().numpy()
-        else:
-            proba = bundle.get("pipeline").predict_proba(
-                [x.squeeze().numpy().flatten()]
-            )[0]
+        with torch.no_grad():
+            logits = model(x)
+            proba = torch.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
 
         pred_idx = int(np.argmax(proba))
-        pred_label = label_names[pred_idx] if label_names else str(pred_idx)
+        pred_label = label_names[pred_idx] if pred_idx < len(label_names) else str(pred_idx)
         return {
             "label": pred_label,
             "confidence": float(proba[pred_idx]),
-            "proba": {label_names[i] if label_names else str(i): float(proba[i]) for i in range(len(proba))},
+            "proba": {
+                (label_names[i] if i < len(label_names) else str(i)): float(proba[i])
+                for i in range(len(proba))
+            },
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": f"WebScreenshots inference error: {e}"}
 
 
 # ---------------------------------------------------------------------------
@@ -267,11 +487,14 @@ def infer_rafli_text(text: str) -> Dict[str, Any]:
         label_names = bundle.get("label_names", bundle.get("classes", []))
         proba = pipeline.predict_proba([text])[0]
         pred_idx = int(np.argmax(proba))
-        pred_label = label_names[pred_idx] if label_names else str(pred_idx)
+        pred_label = label_names[pred_idx] if pred_idx < len(label_names) else str(pred_idx)
         return {
             "label": pred_label,
             "confidence": float(proba[pred_idx]),
-            "proba": {label_names[i] if label_names else str(i): float(proba[i]) for i in range(len(proba))},
+            "proba": {
+                (label_names[i] if i < len(label_names) else str(i)): float(proba[i])
+                for i in range(len(proba))
+            },
         }
     except Exception as e:
         return {"error": str(e)}
@@ -302,22 +525,23 @@ def infer_rafli_document(title: str, description: str) -> Dict[str, Any]:
     try:
         pipeline = bundle["pipeline"]
         text = f"{title} {description}".strip()
-        log_pred = pipeline.predict([text])[0]
-        days = float(np.expm1(max(float(log_pred), 0.0)))
+        log_pred = float(pipeline.predict([text])[0])
+        pred_val = float(np.expm1(max(log_pred, 0.0)))
 
         thresholds = bundle.get("sla_thresholds", SLA_THRESHOLDS_DEFAULTS)
         labels = bundle.get("sla_labels", SLA_CLASS_DEFAULTS)
 
         sla_class = labels[-1]
         for i, thr in enumerate(thresholds):
-            if days <= thr:
+            if pred_val <= thr:
                 sla_class = labels[i]
                 break
 
         return {
-            "days": round(days, 2),
+            "days": round(pred_val, 2),
             "sla_class": sla_class,
-            "log_pred": round(float(log_pred), 4),
+            "log_pred": round(log_pred, 4),
+            "target_unit": bundle.get("target_unit", "resolution_time"),
         }
     except Exception as e:
         return {"error": str(e)}
@@ -337,7 +561,7 @@ def _load_rafli_image_model():
 
 
 def infer_rafli_image(features: np.ndarray) -> Dict[str, Any]:
-    """UI Dark Pattern: classify from feature vector."""
+    """UI Dark Pattern: classify from 58-feature vector."""
     bundle = _load_rafli_image_model()
     if bundle is None:
         return {"error": "Model file not found at models/rafli/rafli_image_dpdgpt_gbdt_model.joblib"}
@@ -347,14 +571,22 @@ def infer_rafli_image(features: np.ndarray) -> Dict[str, Any]:
         feature_cols = bundle.get("feature_columns", [])
         medians = bundle.get("feature_medians", {})
 
-        x = features.reshape(1, -1)
-        proba = pipeline.predict_proba(x)[0]
+        x_arr = np.asarray(features, dtype=np.float64).reshape(1, -1)
+        if feature_cols and x_arr.shape[1] == len(feature_cols):
+            x_in: Any = pd.DataFrame(x_arr, columns=feature_cols)
+        else:
+            x_in = x_arr
+
+        proba = pipeline.predict_proba(x_in)[0]
         pred_idx = int(np.argmax(proba))
-        pred_label = label_names[pred_idx] if label_names else str(pred_idx)
+        pred_label = label_names[pred_idx] if pred_idx < len(label_names) else str(pred_idx)
         return {
             "label": pred_label,
             "confidence": float(proba[pred_idx]),
-            "proba": {label_names[i] if label_names else str(i): float(proba[i]) for i in range(len(proba))},
+            "proba": {
+                (label_names[i] if i < len(label_names) else str(i)): float(proba[i])
+                for i in range(len(proba))
+            },
             "feature_columns": feature_cols,
             "feature_medians": medians,
         }
@@ -374,51 +606,119 @@ def get_rafli_image_meta() -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Model 7 - Fahmud Text: Jira Severity LSTM
+# Model 7 - Fahmud Text: Jira Severity LSTM (Shape-Aware Weight Loader)
 # ---------------------------------------------------------------------------
 
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_fahmud_text_models():
     import torch
     import torch.nn as nn
+
     model_path = "models/fahmud/Jira_LSTM_Model.pt"
     config_path = "models/fahmud/Jira_LSTM_Config.json"
     vocab_path = "models/fahmud/Modeling_06_1_Vocabulary.json"
-    for p in [model_path, config_path, vocab_path]:
+    for p in (model_path, config_path, vocab_path):
         if not Path(p).exists():
             return None, None, None
 
     with open(config_path, "r", encoding="utf-8") as f:
         config = json.load(f)
     with open(vocab_path, "r", encoding="utf-8") as f:
-        vocab = json.load(f)
+        raw_vocab = json.load(f)
 
-    vocab_size = config.get("vocab_size", len(vocab) + 1)
-    embed_dim = config.get("embed_dim", config.get("embedding_dim", 128))
-    hidden_dim = config.get("hidden_dim", 256)
-    n_layers = config.get("num_layers", config.get("n_layers", 2))
-    n_classes = config.get("num_classes", config.get("n_classes", 3))
-    dropout = config.get("dropout", 0.3)
-    max_len = config.get("max_len", config.get("max_length", 200))
+    # Normalisasi struktur vocab:
+    # - Flat dict {word: int}  → pakai langsung
+    # - Nested dict dengan key 'word2idx'/'vocab' → ambil value-nya
+    if isinstance(raw_vocab, dict):
+        # Cek apakah nested (value-nya dict) atau flat (value-nya int/str)
+        first_val = next(iter(raw_vocab.values()), None) if raw_vocab else None
+        if isinstance(first_val, dict):
+            vocab = raw_vocab.get("word2idx", raw_vocab.get("vocab", raw_vocab))
+        else:
+            # Sudah flat {word: index} — pakai langsung
+            vocab = raw_vocab
+    else:
+        vocab = {}
 
-    class LSTMClassifier(nn.Module):
+    raw_obj = _safe_torch_load(model_path)
+
+    # Jika checkpoint menyimpan nn.Module penuh
+    if isinstance(raw_obj, nn.Module):
+        raw_obj.eval()
+        return raw_obj, vocab, config
+
+    # Jika checkpoint menyimpan state_dict: bangun arsitektur persis sesuai shape tensor
+    sd = _unwrap_state_dict(raw_obj)
+    emb_key = next((k for k in sd if "emb" in k.lower() and k.endswith("weight")), None)
+    lstm_ih0 = next((k for k in sd if "weight_ih_l0" in k and "_reverse" not in k), None)
+    lin_weights = [
+        k for k in sd if k.endswith(".weight") and sd[k].ndim == 2 and k != emb_key
+    ]
+
+    if emb_key is None or lstm_ih0 is None or not lin_weights:
+        return None, vocab, config
+
+    vocab_size, embed_dim = sd[emb_key].shape
+    hidden_dim = sd[lstm_ih0].shape[0] // 4
+    bidir = any("_reverse" in k for k in sd)
+    layer_ids = {
+        int(m.group(1))
+        for k in sd
+        for m in [re.search(r"weight_ih_l(\d+)", k)]
+        if m
+    }
+    num_layers = (max(layer_ids) + 1) if layer_ids else 1
+    lstm_prefix = lstm_ih0.rsplit(".", 1)[0]
+
+    class DynamicJiraLSTM(nn.Module):
         def __init__(self):
             super().__init__()
-            self.embed = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
-            self.lstm = nn.LSTM(embed_dim, hidden_dim, n_layers,
-                                batch_first=True, dropout=dropout if n_layers > 1 else 0.0)
-            self.fc = nn.Linear(hidden_dim, n_classes)
-        def forward(self, x):
-            x = self.embed(x)
-            _, (h, _) = self.lstm(x)
-            return self.fc(h[-1])
+            self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
+            self.lstm = nn.LSTM(
+                embed_dim,
+                hidden_dim,
+                num_layers=num_layers,
+                batch_first=True,
+                bidirectional=bidir,
+            )
+            self.fc_layers = nn.ModuleList()
+            for lw in lin_weights:
+                out_f, in_f = sd[lw].shape
+                has_b = lw[:-7] + ".bias" in sd
+                self.fc_layers.append(nn.Linear(in_f, out_f, bias=has_b))
 
-    torch.set_num_threads(2)
-    model = LSTMClassifier()
-    state = torch.load(model_path, map_location="cpu")
-    if isinstance(state, dict) and "state_dict" in state:
-        state = state["state_dict"]
-    model.load_state_dict(state, strict=False)
+        def forward(self, x):
+            x = self.embedding(x)
+            out, (h_n, _) = self.lstm(x)
+            first_in = self.fc_layers[0].in_features
+            if bidir and first_in == hidden_dim * 2:
+                feat = torch.cat((h_n[-2], h_n[-1]), dim=1)
+            elif first_in == out.shape[-1]:
+                feat = out[:, -1, :]
+            else:
+                feat = h_n[-1]
+
+            for idx, layer in enumerate(self.fc_layers):
+                feat = layer(feat)
+                if idx < len(self.fc_layers) - 1:
+                    feat = torch.relu(feat)
+            return feat
+
+    model = DynamicJiraLSTM()
+
+    # Salin bobot langsung berdasarkan kecocokan parameter (anti silent mismatch!)
+    with torch.no_grad():
+        model.embedding.weight.copy_(sd[emb_key])
+        for pname, param in model.lstm.named_parameters():
+            src_key = f"{lstm_prefix}.{pname}"
+            if src_key in sd and sd[src_key].shape == param.shape:
+                param.copy_(sd[src_key])
+        for layer, lw in zip(model.fc_layers, lin_weights):
+            layer.weight.copy_(sd[lw])
+            bk = lw[:-7] + ".bias"
+            if layer.bias is not None and bk in sd:
+                layer.bias.copy_(sd[bk])
+
     model.eval()
     return model, vocab, config
 
@@ -426,28 +726,43 @@ def _load_fahmud_text_models():
 def infer_fahmud_text(text: str) -> Dict[str, Any]:
     """Jira Severity LSTM: 3-class severity classification."""
     import torch
+
     model, vocab, config = _load_fahmud_text_models()
     if model is None:
-        return {"error": "Model files not found at models/fahmud/"}
+        return {"error": "Model files not found or incompatible at models/fahmud/"}
     try:
-        label_names = config.get("label_names", config.get("classes", ["Critical", "Major", "Minor"]))
-        max_len = config.get("max_len", config.get("max_length", 200))
-        unk_idx = vocab.get("<UNK>", vocab.get("[UNK]", 1))
-        tokens = [vocab.get(w, unk_idx) for w in text.lower().split()[:max_len]]
+        label_names = config.get(
+            "classes", config.get("label_names", config.get("class_names", ["Critical", "Major", "Minor"]))
+        )
+        max_len = int(
+            config.get("sequence_length", config.get("max_seq_len", config.get("seq_len", config.get("max_len", 150))))
+        )
+        # Vocab adalah flat {word: int_index} — nilai sudah int, bukan dict
+        unk_idx = int(vocab.get("<OOV>", vocab.get("<UNK>", vocab.get("[UNK]", 1))))
+        toks = re.findall(r"[a-z0-9]+", text.lower())[:max_len]
+        tokens = [int(vocab.get(w, unk_idx)) for w in toks]
         tokens += [0] * (max_len - len(tokens))
+
         x = torch.tensor([tokens], dtype=torch.long)
+        if hasattr(model, "embedding"):
+            x = x.clamp(0, model.embedding.num_embeddings - 1)
+
         with torch.no_grad():
             logits = model(x)
-        proba = torch.softmax(logits, dim=-1).squeeze().numpy()
+            proba = torch.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
+
         pred_idx = int(np.argmax(proba))
-        pred_label = label_names[pred_idx] if label_names else str(pred_idx)
+        pred_label = label_names[pred_idx] if pred_idx < len(label_names) else str(pred_idx)
         return {
             "label": pred_label,
             "confidence": float(proba[pred_idx]),
-            "proba": {label_names[i] if label_names else str(i): float(proba[i]) for i in range(len(proba))},
+            "proba": {
+                (label_names[i] if i < len(label_names) else str(i)): float(proba[i])
+                for i in range(len(proba))
+            },
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": f"Jira LSTM inference error: {e}"}
 
 
 # ---------------------------------------------------------------------------
@@ -472,23 +787,29 @@ def infer_fahmud_document(text: str) -> Dict[str, Any]:
         vectorizer = bundle["vectorizer"]
         lda_model = bundle["lda_model"]
         top_repos = bundle.get("top_repos_per_topic", {})
-        n_topics = lda_model.n_components
+        topic_labels = bundle.get("topic_labels", [])
+        n_topics = int(lda_model.n_components)
 
-        x = vectorizer.transform([text])
+        x = vectorizer.transform([text.lower()])
         topic_dist = lda_model.transform(x)[0]
         dominant_topic = int(np.argmax(topic_dist))
 
-        # Top 10 keywords per topic
         feature_names = vectorizer.get_feature_names_out()
         top_keywords = []
         for topic_idx, topic in enumerate(lda_model.components_):
-            top_w = [feature_names[i] for i in topic.argsort()[:-11:-1]]
+            top_w = [str(feature_names[i]) for i in topic.argsort()[:-11:-1]]
             top_keywords.append({"topic": topic_idx, "keywords": top_w})
 
         recs = top_repos.get(dominant_topic, top_repos.get(str(dominant_topic), []))
+        dom_label = (
+            topic_labels[dominant_topic]
+            if dominant_topic < len(topic_labels)
+            else f"Topic {dominant_topic}"
+        )
 
         return {
             "dominant_topic": dominant_topic,
+            "dominant_topic_label": dom_label,
             "topic_distribution": topic_dist.tolist(),
             "top_keywords": top_keywords,
             "n_topics": n_topics,
@@ -504,21 +825,15 @@ def infer_fahmud_document(text: str) -> Dict[str, Any]:
 
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_fahmud_image_models():
-    import pickle
     paths = {
         "scaler": "models/fahmud/standard_scaler.pkl",
         "pca": "models/fahmud/pca_95.pkl",
         "k2": "models/fahmud/kmeans_k2.pkl",
         "k28": "models/fahmud/kmeans_k28.pkl",
     }
-    missing = [k for k, p in paths.items() if not Path(p).exists()]
-    if missing:
+    if any(not Path(p).exists() for p in paths.values()):
         return None
-    models = {}
-    for key, path in paths.items():
-        with open(path, "rb") as f:
-            models[key] = pickle.load(f)
-    return models
+    return {key: _load_pkl_or_joblib(path) for key, path in paths.items()}
 
 
 def infer_fahmud_image(features: np.ndarray) -> Dict[str, Any]:
@@ -532,12 +847,14 @@ def infer_fahmud_image(features: np.ndarray) -> Dict[str, Any]:
         km2 = models["k2"]
         km28 = models["k28"]
 
-        expected_features = scaler.n_features_in_
-        x = features.reshape(1, -1)
+        expected_features = int(scaler.n_features_in_)
+        x = np.asarray(features, dtype=np.float64).reshape(1, -1)
         if x.shape[1] != expected_features:
             return {
-                "error": f"Expected {expected_features} features, got {x.shape[1]}. "
-                         f"Provide a feature vector of length {expected_features}."
+                "error": (
+                    f"Expected {expected_features} features, got {x.shape[1]}. "
+                    f"Provide a feature vector of length {expected_features}."
+                )
             }
 
         x_scaled = scaler.transform(x)
@@ -554,7 +871,7 @@ def infer_fahmud_image(features: np.ndarray) -> Dict[str, Any]:
             "dist_k2": round(dist_k2, 4),
             "dist_k28": round(dist_k28, 4),
             "n_features_expected": expected_features,
-            "n_pca_components": x_pca.shape[1],
+            "n_pca_components": int(x_pca.shape[1]),
         }
     except Exception as e:
         return {"error": str(e)}
@@ -566,6 +883,6 @@ def get_fahmud_image_meta() -> Dict[str, Any]:
     if models is None:
         return {}
     return {
-        "n_features_in": models["scaler"].n_features_in_,
-        "n_pca_components": models["pca"].n_components_,
+        "n_features_in": int(models["scaler"].n_features_in_),
+        "n_pca_components": int(models["pca"].n_components_),
     }

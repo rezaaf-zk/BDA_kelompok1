@@ -1,9 +1,11 @@
 # src/rag_engine.py
 """FAISS RAG engine + Gemini generation with graceful fallback."""
 from __future__ import annotations
+
 import json
+import os
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -18,6 +20,7 @@ GEMINI_MODEL = "gemini-2.5-flash"
 
 class RAGAssets:
     """Container for loaded RAG assets."""
+
     def __init__(self):
         self.index = None
         self.chunks_df: Optional[pd.DataFrame] = None
@@ -60,14 +63,36 @@ def load_rag_assets() -> RAGAssets:
         return assets
 
     try:
+        import torch
+        torch.set_num_threads(2)
         from sentence_transformers import SentenceTransformer
-        assets.embedder = SentenceTransformer(EMBED_MODEL, device="cpu")
+
+        model_name = assets.manifest.get("embedding_model", EMBED_MODEL)
+        assets.embedder = SentenceTransformer(model_name, device="cpu")
     except Exception as e:
         assets.error = f"Gagal memuat SentenceTransformer: {e}"
         return assets
 
     assets.ready = True
     return assets
+
+
+def _norm_token(val: str) -> str:
+    return str(val).strip().lower().replace("_", " ").replace("-", " ")
+
+
+def _match_member(row_val: str, filter_val: str) -> bool:
+    """Cocokkan 'Reza' dengan 'Reza (09020624041)' maupun sebaliknya."""
+    rv = str(row_val).strip().lower()
+    fv = str(filter_val).strip().lower()
+    return (fv in rv) or (rv in fv)
+
+
+def _match_source_type(row_val: str, filter_val: str) -> bool:
+    """Cocokkan 'member_kb' / 'Member KB' / 'external_reading' secara fleksibel."""
+    rv = _norm_token(row_val)
+    fv = _norm_token(filter_val)
+    return (fv == rv) or (fv in rv) or (rv in fv)
 
 
 def retrieve(
@@ -79,45 +104,49 @@ def retrieve(
     filter_source_type: str = "Semua",
 ) -> List[Dict[str, Any]]:
     """Encode query, search FAISS, apply metadata filters, return top results."""
-    if not assets.ready:
+    if not assets.ready or not query.strip():
         return []
 
     q_vec = assets.embedder.encode(
         [query], normalize_embeddings=True, show_progress_bar=False
     ).astype(np.float32)
 
-    # Search more than top_k to allow post-filtering
-    search_k = min(top_k * 10, assets.total_chunks)
+    has_filter = any(
+        f != "Semua" for f in (filter_member, filter_modality, filter_source_type)
+    )
+    # Perluas kandidat saat filter aktif agar hasil tetap penuh walau kategori jarang
+    search_k = (
+        min(max(top_k * 40, 400), assets.total_chunks)
+        if has_filter
+        else min(max(top_k * 5, 25), assets.total_chunks)
+    )
     scores, indices = assets.index.search(q_vec, search_k)
 
     df = assets.chunks_df
-    results = []
+    results: List[Dict[str, Any]] = []
     for score, idx in zip(scores[0], indices[0]):
         if idx < 0 or idx >= len(df):
             continue
-        row = df.iloc[idx]
+        row = df.iloc[int(idx)]
 
-        # Apply filters
-        if filter_member != "Semua":
-            mem = str(row.get("member_name", row.get("member", "")))
-            if mem.lower() != filter_member.lower():
-                continue
-        if filter_modality != "Semua":
-            mod = str(row.get("modality", ""))
-            if mod.lower() != filter_modality.lower():
-                continue
-        if filter_source_type != "Semua":
-            src = str(row.get("source_type", row.get("type", "")))
-            if src.lower() != filter_source_type.lower():
-                continue
+        mem = str(row.get("member", row.get("member_name", "")))
+        mod = str(row.get("modality", ""))
+        src_type = str(row.get("chunk_type", row.get("source_type", row.get("type", ""))))
+
+        if filter_member != "Semua" and not _match_member(mem, filter_member):
+            continue
+        if filter_modality != "Semua" and mod.strip().lower() != filter_modality.strip().lower():
+            continue
+        if filter_source_type != "Semua" and not _match_source_type(src_type, filter_source_type):
+            continue
 
         results.append({
             "rank": len(results) + 1,
             "text": str(row.get("text", row.get("chunk_text", ""))),
             "score": float(score),
-            "member": str(row.get("member_name", row.get("member", ""))),
-            "modality": str(row.get("modality", "")),
-            "source_type": str(row.get("source_type", row.get("type", ""))),
+            "member": mem,
+            "modality": mod,
+            "source_type": src_type,
             "source": str(row.get("source", "")),
         })
         if len(results) >= top_k:
@@ -126,34 +155,48 @@ def retrieve(
     return results
 
 
+def _get_gemini_api_key() -> str:
+    try:
+        key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        if key:
+            return key
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
 def generate_answer(
     query: str,
     retrieved: List[Dict[str, Any]],
 ) -> tuple[str, bool]:
     """Generate answer with Gemini. Returns (answer_text, used_llm: bool)."""
-    # Build context
-    context_parts = []
-    for item in retrieved:
-        context_parts.append(
-            f"[Sumber {item['rank']}] (member={item['member']}, modality={item['modality']}, "
-            f"source_type={item['source_type']}, sim={item['score']:.4f})\n{item['text']}"
+    if not retrieved:
+        return (
+            "Tidak ditemukan potongan referensi yang cocok dengan filter dan pertanyaan tersebut. "
+            "Coba ubah filter ke **Semua** atau gunakan kata kunci yang lebih umum.",
+            False,
         )
+
+    context_parts = [
+        f"[Sumber {item['rank']}] (member={item['member']}, modality={item['modality']}, "
+        f"chunk_type={item['source_type']}, source={item['source']}, sim={item['score']:.4f})\n{item['text']}"
+        for item in retrieved
+    ]
     context_str = "\n\n".join(context_parts)
 
     system_prompt = (
-        "Kamu adalah asisten analitik Kelompok 1 BDA. "
+        "Kamu adalah asisten analitik Kelompok 1 BDA (Reza, Rafli, Fahmud). "
         "Jawab HANYA berdasarkan konteks FAISS Kelompok 1 yang diberikan. "
         "Sertakan angka metrik yang tepat jika tersedia. "
         "Kutip sumber dengan format [Sumber N] sesuai nomor yang diberikan. "
         "Jika konteks tidak cukup untuk menjawab, katakan dengan jelas bahwa informasi tidak tersedia dalam basis pengetahuan ini. "
-        "Jawab dalam Bahasa Indonesia."
+        "Jawab dalam Bahasa Indonesia yang ringkas dan terstruktur."
     )
 
-    # Try Gemini
     try:
-        api_key = st.secrets.get("GEMINI_API_KEY", "")
-        if not api_key or api_key == "GANTI_DENGAN_GEMINI_API_KEY":
-            raise ValueError("GEMINI_API_KEY tidak dikonfigurasi")
+        api_key = _get_gemini_api_key()
+        if not api_key or "GANTI_DENGAN" in api_key:
+            raise ValueError("GEMINI_API_KEY belum dikonfigurasi")
 
         from google import genai
         client = genai.Client(api_key=api_key)
@@ -169,20 +212,22 @@ def generate_answer(
             model=GEMINI_MODEL,
             contents=full_prompt,
         )
-        return response.text, True
+        ans = (getattr(response, "text", None) or "").strip()
+        if not ans:
+            raise ValueError("Respon Gemini kosong")
+        return ans, True
 
-    except Exception:
-        # Retrieval-only fallback — no traceback shown to user
-        fallback_lines = ["**Retrieval-Only Mode** (Gemini API tidak tersedia)\n"]
-        fallback_lines.append(f"Pertanyaan: *{query}*\n")
-        if retrieved:
-            fallback_lines.append("Chunk paling relevan dari basis pengetahuan:")
-            for item in retrieved[:3]:
-                snippet = item["text"][:300].replace("\n", " ")
-                fallback_lines.append(
-                    f"- **[Sumber {item['rank']}]** (sim={item['score']:.4f}, "
-                    f"{item['member']}/{item['modality']}): {snippet}..."
-                )
-        else:
-            fallback_lines.append("Tidak ada chunk relevan ditemukan.")
+    except Exception as exc:
+        reason = type(exc).__name__ if "GANTI_DENGAN" not in str(exc) else "API key belum diisi"
+        fallback_lines = [
+            f"**Retrieval-Only Mode** *(Gemini API tidak aktif: {reason})*\n",
+            f"Pertanyaan: *{query}*\n",
+            "Chunk paling relevan dari basis pengetahuan Kelompok 1:",
+        ]
+        for item in retrieved[:3]:
+            snippet = item["text"][:320].replace("\n", " ")
+            fallback_lines.append(
+                f"- **[Sumber {item['rank']}]** (`sim={item['score']:.4f}`, "
+                f"{item['member']} · {item['modality']} · {item['source_type']}): {snippet}..."
+            )
         return "\n".join(fallback_lines), False

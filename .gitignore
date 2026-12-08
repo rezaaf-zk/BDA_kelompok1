@@ -5,3 +5,8 @@ __pycache__/
 .DS_Store
 .venv/
 venv/
+
+# File bobot model & dataset — terlalu besar untuk GitHub (>100 MB)
+# Salin dari Google Drive secara lokal, jangan di-commit
+models/
+rag_store/
