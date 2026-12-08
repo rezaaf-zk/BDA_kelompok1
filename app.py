@@ -569,3 +569,246 @@ elif page == "Live Inference (9 Model AI)":
                         f"Jarak Centroid K=2: {badge(dist_str, 'amber')}",
                         unsafe_allow_html=True,
                     )
+
+
+# =============================================================================
+# PAGE 3: Unified RAG Assistant
+# =============================================================================
+elif page == "Unified RAG Assistant":
+    st.markdown("## Unified RAG Assistant")
+    st.markdown("<hr class='bda-divider' />", unsafe_allow_html=True)
+
+    # Sidebar filters
+    with st.sidebar:
+        st.markdown("<div class='sidebar-header'>Filter RAG</div>", unsafe_allow_html=True)
+        rag_member = st.selectbox("Member", ["Semua", "Reza", "Rafli", "Fahmud"], key="rag_member")
+        rag_modality = st.selectbox("Modality", ["Semua", "Text", "Document", "Image"], key="rag_modality")
+        rag_source = st.selectbox(
+            "Source Type",
+            ["Semua", "bda_report", "metrics_table", "model_config", "member_kb", "external_reading"],
+            key="rag_source",
+        )
+        rag_topk = st.slider("Top-K", min_value=3, max_value=10, value=5, key="rag_topk")
+
+    with st.spinner("Memuat RAG assets..."):
+        rag = load_rag_assets()
+
+    if not rag.ready:
+        st.warning(f"RAG assets belum dimuat: {rag.error}")
+        st.info("Download file RAG dari Google Drive ke folder rag_store/ terlebih dahulu.")
+    else:
+        # Preset questions
+        PRESET_QS = [
+            "Apa saja CWE yang ditemukan pada analisis VDISC dan berapa confidence-nya?",
+            "Bagaimana evaluasi model DPDGPT-GBDT dan TAWOS Ridge pada data Rafli?",
+            "Apa hasil clustering RICO K-Means K=2 dan K=28, dan topik apa yang dominan di DocMine LDA?",
+            "Bandingkan performa 9 model AI: accuracy, F1-score, dan metrik evaluasi utama masing-masing.",
+        ]
+        st.markdown("**Pertanyaan Cepat:**")
+        preset_cols = st.columns(2)
+        for i, q in enumerate(PRESET_QS):
+            with preset_cols[i % 2]:
+                if st.button(q[:60] + "...", key=f"rag_preset_{i}"):
+                    st.session_state["rag_input"] = q
+
+        # Initialize chat history
+        if "rag_messages" not in st.session_state:
+            st.session_state["rag_messages"] = []
+
+        col_reset, _ = st.columns([1, 5])
+        with col_reset:
+            if st.button("Reset Percakapan", key="rag_reset"):
+                st.session_state["rag_messages"] = []
+                st.rerun()
+
+        # Display history
+        for msg in st.session_state["rag_messages"]:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+                if msg.get("citations"):
+                    with st.expander(f"Sumber FAISS ({len(msg['citations'])} chunk)"):
+                        for cit in msg["citations"]:
+                            st.markdown(
+                                citation_card(
+                                    cit["rank"], cit["text"][:400],
+                                    cit["source_type"], cit["score"],
+                                    cit["member"], cit["modality"],
+                                ),
+                                unsafe_allow_html=True,
+                            )
+
+        # Chat input
+        user_query = st.chat_input(
+            "Tanya tentang hasil BDA Kelompok 1...",
+            key="rag_chat_input",
+        )
+        # Also handle preset button
+        if not user_query and st.session_state.get("rag_input"):
+            user_query = st.session_state.pop("rag_input")
+
+        if user_query:
+            st.session_state["rag_messages"].append({"role": "user", "content": user_query})
+            with st.chat_message("user"):
+                st.markdown(user_query)
+
+            with st.spinner("Mencari konteks relevan..."):
+                retrieved = retrieve(
+                    rag, user_query,
+                    top_k=rag_topk,
+                    filter_member=rag_member,
+                    filter_modality=rag_modality,
+                    filter_source_type=rag_source,
+                )
+
+            with st.spinner("Menghasilkan jawaban..."):
+                answer, used_llm = generate_answer(user_query, retrieved)
+
+            with st.chat_message("assistant"):
+                st.markdown(answer)
+                if retrieved:
+                    with st.expander(f"Sumber FAISS ({len(retrieved)} chunk)"):
+                        for cit in retrieved:
+                            st.markdown(
+                                citation_card(
+                                    cit["rank"], cit["text"][:400],
+                                    cit["source_type"], cit["score"],
+                                    cit["member"], cit["modality"],
+                                ),
+                                unsafe_allow_html=True,
+                            )
+
+            st.session_state["rag_messages"].append({
+                "role": "assistant",
+                "content": answer,
+                "citations": retrieved,
+            })
+
+
+# =============================================================================
+# PAGE 4: Status Sistem & Katalog Model
+# =============================================================================
+elif page == "Status Sistem & Katalog Model":
+    st.markdown("## Status Sistem & Katalog Model")
+    st.markdown("<hr class='bda-divider' />", unsafe_allow_html=True)
+
+    # Check GEMINI_API_KEY
+    try:
+        gemini_key = st.secrets.get("GEMINI_API_KEY", "")
+        gemini_ok = bool(gemini_key) and gemini_key != "GANTI_DENGAN_GEMINI_API_KEY"
+    except Exception:
+        gemini_key = ""
+        gemini_ok = False
+
+    # RAG assets
+    with st.spinner("Mengaudit sistem..."):
+        rag = load_rag_assets()
+
+    st.markdown("### Status API & RAG")
+    api_rows = [
+        {"Komponen": "GEMINI_API_KEY", "Status": badge("Dikonfigurasi", "green") if gemini_ok else badge("Belum dikonfigurasi", "red"), "Info": "Lihat secrets.toml"},
+        {"Komponen": "FAISS Index", "Status": badge("Siap", "green") if rag.ready else badge("Tidak tersedia", "red"), "Info": "rag_store/group_rag_faiss.index"},
+        {"Komponen": "Chunks Parquet", "Status": badge("Siap", "green") if rag.ready else badge("Tidak tersedia", "red"), "Info": f"{rag.total_chunks:,} chunks" if rag.ready else rag.error},
+        {"Komponen": "RAG Manifest", "Status": badge("Ada", "green") if rag.manifest else badge("Tidak ada", "amber"), "Info": str(list(rag.manifest.keys()))[:80] if rag.manifest else ""},
+    ]
+    for row in api_rows:
+        c1, c2, c3 = st.columns([3, 2, 5])
+        with c1:
+            st.markdown(f"**{row['Komponen']}**")
+        with c2:
+            st.markdown(row["Status"], unsafe_allow_html=True)
+        with c3:
+            st.caption(row["Info"])
+    st.markdown("<hr class='bda-divider' />", unsafe_allow_html=True)
+
+    st.markdown("### Katalog File Model")
+    MODEL_FILES = [
+        ("Reza", "Text", "models/reza/vdisc_cnn_rf_artifact.joblib"),
+        ("Reza", "Text", "models/reza/vdisc_cnn_extractor.pt"),
+        ("Reza", "Document", "models/reza/arxiv_galke2022_artifact.joblib"),
+        ("Reza", "Document", "models/reza/arxiv_galke2022_widemlp.pt (via gdown)"),
+        ("Reza", "Image", "models/reza/webscreenshots_convnext_tiny_artifact.joblib"),
+        ("Reza", "Image", "models/reza/webscreenshots_convnext_tiny.pt (via gdown)"),
+        ("Rafli", "Text", "models/rafli/rafli_teks_bughub_model.joblib"),
+        ("Rafli", "Document", "models/rafli/rafli_document_tawos_ridge_model.joblib"),
+        ("Rafli", "Image", "models/rafli/rafli_image_dpdgpt_gbdt_model.joblib"),
+        ("Fahmud", "Text", "models/fahmud/Jira_LSTM_Model.pt"),
+        ("Fahmud", "Text", "models/fahmud/Jira_LSTM_Config.json"),
+        ("Fahmud", "Text", "models/fahmud/Modeling_06_1_Vocabulary.json"),
+        ("Fahmud", "Document", "models/fahmud/fahmud_doc_lda_modifikasi.joblib"),
+        ("Fahmud", "Image", "models/fahmud/standard_scaler.pkl"),
+        ("Fahmud", "Image", "models/fahmud/pca_95.pkl"),
+        ("Fahmud", "Image", "models/fahmud/kmeans_k2.pkl"),
+        ("Fahmud", "Image", "models/fahmud/kmeans_k28.pkl"),
+    ]
+    RAG_FILES = [
+        "rag_store/group_rag_faiss.index",
+        "rag_store/group_rag_chunks.parquet",
+        "rag_store/group_rag_manifest.json",
+        "rag_store/pyspark_unified/",
+    ]
+
+    table_rows = []
+    for member, modality, path in MODEL_FILES:
+        clean_path = path.replace(" (via gdown)", "")
+        p = Path(clean_path)
+        exists = p.exists()
+        size_str = ""
+        if exists:
+            try:
+                size_str = f"{p.stat().st_size / 1024:.1f} KB"
+            except Exception:
+                size_str = "?"
+        via_gdown = "(via gdown)" in path
+        status_html = badge("Ada", "green") if exists else (badge("gdown", "amber") if via_gdown else badge("Perlu download", "red"))
+        table_rows.append({
+            "Member": member,
+            "Modality": modality,
+            "File": clean_path,
+            "Ukuran": size_str,
+            "Status": status_html,
+        })
+
+    st.markdown("#### Model Files")
+    for row in table_rows:
+        c1, c2, c3, c4, c5 = st.columns([1.5, 1, 4, 1.5, 2])
+        with c1: st.caption(row["Member"])
+        with c2: st.caption(row["Modality"])
+        with c3: st.caption(row["File"])
+        with c4: st.caption(row["Ukuran"])
+        with c5: st.markdown(row["Status"], unsafe_allow_html=True)
+
+    st.markdown("#### RAG Store Files")
+    for path in RAG_FILES:
+        p = Path(path.rstrip("/"))
+        exists = p.exists()
+        size_str = ""
+        if exists and p.is_file():
+            try:
+                size_str = f"{p.stat().st_size / 1024:.1f} KB"
+            except Exception:
+                size_str = "?"
+        elif exists and p.is_dir():
+            try:
+                n = len(list(p.glob("*.parquet")))
+                size_str = f"{n} parquet files"
+            except Exception:
+                size_str = "dir"
+        status_html = badge("Ada", "green") if exists else badge("Perlu download", "red")
+        c1, c2, c3 = st.columns([5, 2, 2])
+        with c1: st.caption(path)
+        with c2: st.caption(size_str)
+        with c3: st.markdown(status_html, unsafe_allow_html=True)
+
+    # PySpark status
+    st.markdown("<hr class='bda-divider' />", unsafe_allow_html=True)
+    st.markdown("### Status PySpark Engine")
+    with st.spinner("Memeriksa PySpark..."):
+        spark_res = load_spark_data()
+    engine_color = "green" if spark_res.engine == "pyspark" else ("amber" if spark_res.engine == "pandas" else "red")
+    st.markdown(
+        f"Engine aktif: {badge(spark_res.engine.upper(), engine_color)}  "
+        f"Total Records: {badge(str(spark_res.total_records), 'navy')}",
+        unsafe_allow_html=True,
+    )
+    if spark_res.error:
+        st.caption(f"Pesan: {spark_res.error}")
