@@ -1,4 +1,4 @@
-# src/inference_engine.py
+﻿# src/inference_engine.py
 """Lazy-loading inference engine for all 9 Kelompok 1 BDA models."""
 from __future__ import annotations
 
@@ -117,8 +117,8 @@ def _load_pkl_or_joblib(path: str):
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_vdisc_models():
     import joblib
-    artifact_path = "models/reza/vdisc_cnn_rf_artifact.joblib"
-    extractor_path = "models/reza/vdisc_cnn_extractor.pt"
+    artifact_path = "models/Reza/vdisc_cnn_rf_artifact.joblib"
+    extractor_path = "models/Reza/vdisc_cnn_extractor.pt"
     if not Path(artifact_path).exists() or not Path(extractor_path).exists():
         return None, None, None, None, 500
 
@@ -166,7 +166,7 @@ def infer_reza_text(code: str) -> Dict[str, Any]:
 
     clf, cnn_raw, threshold, word2idx, max_len = _load_vdisc_models()
     if clf is None or cnn_raw is None:
-        return {"error": "Model files not found at models/reza/"}
+        return {"error": "Model files not found at models/Reza/"}
 
     try:
         tok_pattern = re.compile(
@@ -267,9 +267,9 @@ def infer_reza_text(code: str) -> Dict[str, Any]:
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_arxiv_models():
     import joblib
-    artifact_path = "models/reza/arxiv_galke2022_artifact.joblib"
+    artifact_path = "models/Reza/arxiv_galke2022_artifact.joblib"
     pt_path = ensure_weight_file(
-        "models/reza/arxiv_galke2022_widemlp.pt", "arxiv_widemlp_pt"
+        "models/Reza/arxiv_galke2022_widemlp.pt", "arxiv_widemlp_pt"
     )
     if not Path(artifact_path).exists():
         return None, None
@@ -286,7 +286,7 @@ def infer_reza_document(text: str) -> Dict[str, Any]:
 
     bundle, pt_obj = _load_arxiv_models()
     if bundle is None:
-        return {"error": "Model file not found at models/reza/arxiv_galke2022_artifact.joblib"}
+        return {"error": "Model file not found at models/Reza/arxiv_galke2022_artifact.joblib"}
 
     try:
         label_names = bundle.get("label_names", bundle.get("classes", []))
@@ -301,7 +301,7 @@ def infer_reza_document(text: str) -> Dict[str, Any]:
                 return {
                     "error": (
                         "Bobot WideMLP (arxiv_galke2022_widemlp.pt) belum tersedia. "
-                        "Pastikan file ada di models/reza/ atau isi URL di secrets.toml [model_urls]."
+                        "Pastikan file ada di models/Reza/ atau isi URL di secrets.toml [model_urls]."
                     )
                 }
 
@@ -389,9 +389,9 @@ def _load_webscreenshots_models():
     import torch.nn as nn
     from torchvision.models import convnext_tiny
 
-    artifact_path = "models/reza/webscreenshots_convnext_tiny_artifact.joblib"
+    artifact_path = "models/Reza/webscreenshots_convnext_tiny_artifact.joblib"
     pt_path = ensure_weight_file(
-        "models/reza/webscreenshots_convnext_tiny.pt", "webscreenshots_pt"
+        "models/Reza/webscreenshots_convnext_tiny.pt", "webscreenshots_pt"
     )
     if not Path(artifact_path).exists():
         return None, None
@@ -425,12 +425,12 @@ def infer_reza_image(image_bytes: bytes) -> Dict[str, Any]:
 
     bundle, model = _load_webscreenshots_models()
     if bundle is None:
-        return {"error": "Model file not found at models/reza/webscreenshots_convnext_tiny_artifact.joblib"}
+        return {"error": "Model file not found at models/Reza/webscreenshots_convnext_tiny_artifact.joblib"}
     if model is None:
         return {
             "error": (
                 "Bobot ConvNeXt-Tiny (webscreenshots_convnext_tiny.pt) belum tersedia. "
-                "Pastikan file ada di models/reza/ atau isi URL di secrets.toml [model_urls]."
+                "Pastikan file ada di models/Reza/ atau isi URL di secrets.toml [model_urls]."
             )
         }
 
@@ -471,7 +471,7 @@ def infer_reza_image(image_bytes: bytes) -> Dict[str, Any]:
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_rafli_text_model():
     import joblib
-    path = "models/rafli/rafli_teks_bughub_model.joblib"
+    path = "models/Rafli/rafli_teks_bughub_model.joblib"
     if not Path(path).exists():
         return None
     return joblib.load(path)
@@ -481,7 +481,7 @@ def infer_rafli_text(text: str) -> Dict[str, Any]:
     """BugHub bug report category classification."""
     bundle = _load_rafli_text_model()
     if bundle is None:
-        return {"error": "Model file not found at models/rafli/rafli_teks_bughub_model.joblib"}
+        return {"error": "Model file not found at models/Rafli/rafli_teks_bughub_model.joblib"}
     try:
         pipeline = bundle["pipeline"]
         label_names = bundle.get("label_names", bundle.get("classes", []))
@@ -507,7 +507,7 @@ def infer_rafli_text(text: str) -> Dict[str, Any]:
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_rafli_doc_model():
     import joblib
-    path = "models/rafli/rafli_document_tawos_ridge_model.joblib"
+    path = "models/Rafli/rafli_document_tawos_ridge_model.joblib"
     if not Path(path).exists():
         return None
     return joblib.load(path)
@@ -521,7 +521,7 @@ def infer_rafli_document(title: str, description: str) -> Dict[str, Any]:
     """Jira TAWOS: predict resolution time + SLA class."""
     bundle = _load_rafli_doc_model()
     if bundle is None:
-        return {"error": "Model file not found at models/rafli/rafli_document_tawos_ridge_model.joblib"}
+        return {"error": "Model file not found at models/Rafli/rafli_document_tawos_ridge_model.joblib"}
     try:
         pipeline = bundle["pipeline"]
         text = f"{title} {description}".strip()
@@ -554,7 +554,7 @@ def infer_rafli_document(title: str, description: str) -> Dict[str, Any]:
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_rafli_image_model():
     import joblib
-    path = "models/rafli/rafli_image_dpdgpt_gbdt_model.joblib"
+    path = "models/Rafli/rafli_image_dpdgpt_gbdt_model.joblib"
     if not Path(path).exists():
         return None
     return joblib.load(path)
@@ -564,7 +564,7 @@ def infer_rafli_image(features: np.ndarray) -> Dict[str, Any]:
     """UI Dark Pattern: classify from 58-feature vector."""
     bundle = _load_rafli_image_model()
     if bundle is None:
-        return {"error": "Model file not found at models/rafli/rafli_image_dpdgpt_gbdt_model.joblib"}
+        return {"error": "Model file not found at models/Rafli/rafli_image_dpdgpt_gbdt_model.joblib"}
     try:
         pipeline = bundle["pipeline"]
         label_names = bundle.get("label_names", bundle.get("classes", []))
@@ -614,9 +614,9 @@ def _load_fahmud_text_models():
     import torch
     import torch.nn as nn
 
-    model_path = "models/fahmud/Jira_LSTM_Model.pt"
-    config_path = "models/fahmud/Jira_LSTM_Config.json"
-    vocab_path = "models/fahmud/Modeling_06_1_Vocabulary.json"
+    model_path = "models/Fahmud/Jira_LSTM_Model.pt"
+    config_path = "models/Fahmud/Jira_LSTM_Config.json"
+    vocab_path = "models/Fahmud/Modeling_06_1_Vocabulary.json"
     for p in (model_path, config_path, vocab_path):
         if not Path(p).exists():
             return None, None, None
@@ -627,15 +627,15 @@ def _load_fahmud_text_models():
         raw_vocab = json.load(f)
 
     # Normalisasi struktur vocab:
-    # - Flat dict {word: int}  → pakai langsung
-    # - Nested dict dengan key 'word2idx'/'vocab' → ambil value-nya
+    # - Flat dict {word: int}  â†’ pakai langsung
+    # - Nested dict dengan key 'word2idx'/'vocab' â†’ ambil value-nya
     if isinstance(raw_vocab, dict):
         # Cek apakah nested (value-nya dict) atau flat (value-nya int/str)
         first_val = next(iter(raw_vocab.values()), None) if raw_vocab else None
         if isinstance(first_val, dict):
             vocab = raw_vocab.get("word2idx", raw_vocab.get("vocab", raw_vocab))
         else:
-            # Sudah flat {word: index} — pakai langsung
+            # Sudah flat {word: index} â€” pakai langsung
             vocab = raw_vocab
     else:
         vocab = {}
@@ -729,7 +729,7 @@ def infer_fahmud_text(text: str) -> Dict[str, Any]:
 
     model, vocab, config = _load_fahmud_text_models()
     if model is None:
-        return {"error": "Model files not found or incompatible at models/fahmud/"}
+        return {"error": "Model files not found or incompatible at models/Fahmud/"}
     try:
         label_names = config.get(
             "classes", config.get("label_names", config.get("class_names", ["Critical", "Major", "Minor"]))
@@ -737,7 +737,7 @@ def infer_fahmud_text(text: str) -> Dict[str, Any]:
         max_len = int(
             config.get("sequence_length", config.get("max_seq_len", config.get("seq_len", config.get("max_len", 150))))
         )
-        # Vocab adalah flat {word: int_index} — nilai sudah int, bukan dict
+        # Vocab adalah flat {word: int_index} â€” nilai sudah int, bukan dict
         unk_idx = int(vocab.get("<OOV>", vocab.get("<UNK>", vocab.get("[UNK]", 1))))
         toks = re.findall(r"[a-z0-9]+", text.lower())[:max_len]
         tokens = [int(vocab.get(w, unk_idx)) for w in toks]
@@ -772,7 +772,7 @@ def infer_fahmud_text(text: str) -> Dict[str, Any]:
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_fahmud_doc_model():
     import joblib
-    path = "models/fahmud/fahmud_doc_lda_modifikasi.joblib"
+    path = "models/Fahmud/fahmud_doc_lda_modifikasi.joblib"
     if not Path(path).exists():
         return None
     return joblib.load(path)
@@ -782,7 +782,7 @@ def infer_fahmud_document(text: str) -> Dict[str, Any]:
     """DocMine LDA: topic modeling and similar repo recommendation."""
     bundle = _load_fahmud_doc_model()
     if bundle is None:
-        return {"error": "Model file not found at models/fahmud/fahmud_doc_lda_modifikasi.joblib"}
+        return {"error": "Model file not found at models/Fahmud/fahmud_doc_lda_modifikasi.joblib"}
     try:
         vectorizer = bundle["vectorizer"]
         lda_model = bundle["lda_model"]
@@ -826,10 +826,10 @@ def infer_fahmud_document(text: str) -> Dict[str, Any]:
 @st.cache_resource(max_entries=2, show_spinner=False)
 def _load_fahmud_image_models():
     paths = {
-        "scaler": "models/fahmud/standard_scaler.pkl",
-        "pca": "models/fahmud/pca_95.pkl",
-        "k2": "models/fahmud/kmeans_k2.pkl",
-        "k28": "models/fahmud/kmeans_k28.pkl",
+        "scaler": "models/Fahmud/standard_scaler.pkl",
+        "pca": "models/Fahmud/pca_95.pkl",
+        "k2": "models/Fahmud/kmeans_k2.pkl",
+        "k28": "models/Fahmud/kmeans_k28.pkl",
     }
     if any(not Path(p).exists() for p in paths.values()):
         return None
@@ -840,7 +840,7 @@ def infer_fahmud_image(features: np.ndarray) -> Dict[str, Any]:
     """RICO K-Means clustering (K=2 macro, K=28 granular)."""
     models = _load_fahmud_image_models()
     if models is None:
-        return {"error": "Model files not found at models/fahmud/"}
+        return {"error": "Model files not found at models/Fahmud/"}
     try:
         scaler = models["scaler"]
         pca = models["pca"]

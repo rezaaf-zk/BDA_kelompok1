@@ -1,0 +1,36 @@
+{
+  "group": "Kelompok 1 (Reza, Rafli, Fahmud)",
+  "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "embedding_dim": 384,
+  "total_chunks": 6238,
+  "chunks_by_member": {
+    "Reza (09020624041)": 2996,
+    "Rafli (09020624038)": 2036,
+    "Fahmud (09030624071)": 1206
+  },
+  "chunks_by_modality": {
+    "Document": 2476,
+    "Text": 2040,
+    "Image": 1722
+  },
+  "chunks_by_type": {
+    "member_kb": 2939,
+    "external_reading": 2200,
+    "metrics_table": 1017,
+    "model_config": 61,
+    "bda_report": 21
+  },
+  "pyspark_unified_rows": 32060,
+  "pyspark_unified_files": [
+    "01_reza_text.parquet",
+    "02_reza_document.parquet",
+    "03_reza_image.parquet",
+    "04_rafli_text.parquet",
+    "05_rafli_document.parquet",
+    "06_rafli_image.parquet",
+    "07_fahmud_text.parquet",
+    "08_fahmud_document.parquet",
+    "09_fahmud_image.parquet"
+  ],
+  "built_at": "2026-12-08 11:34:03"
+}

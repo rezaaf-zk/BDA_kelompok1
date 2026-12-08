@@ -1,0 +1,18 @@
+{
+    "nama_model": "Jira LSTM Text Classifier",
+    "framework": "PyTorch",
+    "jenis_model": "LSTM",
+    "embedding_dim": 32,
+    "hidden_size": 32,
+    "num_layers": 1,
+    "num_classes": 3,
+    "dropout": 0.2,
+    "vocab_size": 100000,
+    "sequence_length": 150,
+    "classes": [
+        "Critical",
+        "Major",
+        "Minor"
+    ],
+    "source_checkpoint": "Modeling_07_1_Model_LSTM_Best.pth"
+}
