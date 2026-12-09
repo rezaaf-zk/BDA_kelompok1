@@ -373,7 +373,7 @@ elif page == "Live Inference (9 Model AI)":
     elif sel_model == "Rafli — Image (UI Dark Pattern)":
         st.markdown("**Input: Fitur UI (CSV atau form interaktif)**")
         input_mode = st.radio("Mode Input", ["Form Interaktif", "Upload CSV"], key="dp_mode")
-        meta = get_rafli_image_meta()
+        meta = get_rafli_image_meta() if Path("models/Rafli/rafli_image_dpdgpt_gbdt_model.joblib").exists() else {}
         feature_cols = meta.get("feature_columns", [])
         medians = meta.get("feature_medians", {})
 
@@ -523,7 +523,7 @@ elif page == "Live Inference (9 Model AI)":
     # ----- Model 9: RICO K-Means -----
     elif sel_model == "Fahmud — Image (RICO Clustering)":
         st.markdown("**Input: Screenshot mobile UI atau vektor fitur CSV**")
-        meta = get_fahmud_image_meta()
+        meta = get_fahmud_image_meta() if Path("models/Fahmud/standard_scaler.pkl").exists() else {}
         n_features = meta.get("n_features_in", None)
         input_mode = st.radio("Mode Input", ["Vektor Fitur (Manual)", "Upload CSV"], key="rico_mode")
 

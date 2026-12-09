@@ -557,7 +557,11 @@ def _load_rafli_image_model():
     path = "models/Rafli/rafli_image_dpdgpt_gbdt_model.joblib"
     if not Path(path).exists():
         return None
-    return joblib.load(path)
+    try:
+        return joblib.load(path)
+    except Exception as e:
+        st.warning(f"Gagal memuat model Rafli Image: {e}")
+        return None
 
 
 def infer_rafli_image(features: np.ndarray) -> Dict[str, Any]:
