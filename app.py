@@ -65,8 +65,18 @@ if page == "Ringkasan Eksekutif & PySpark BDA":
     # Load assets
     with st.spinner("Memuat data PySpark..."):
         spark_res = load_spark_data()
-    with st.spinner("Memuat RAG assets..."):
-        rag = load_rag_assets()
+
+    # RAG hanya untuk total_chunks di KPI — load ringan saja (tanpa embedder)
+    rag_chunks_count = 0
+    rag_ready = False
+    try:
+        from pathlib import Path as _P
+        if _P(CHUNKS_PATH).exists():
+            import pandas as _pd2
+            rag_chunks_count = len(_pd2.read_parquet(CHUNKS_PATH))
+            rag_ready = True
+    except Exception:
+        pass
 
     # --- KPI Cards ---
     c1, c2, c3, c4 = st.columns(4)
@@ -89,10 +99,9 @@ if page == "Ringkasan Eksekutif & PySpark BDA":
             unsafe_allow_html=True,
         )
     with c4:
-        total_chunks = rag.total_chunks if rag.ready else 0
         st.markdown(
-            kpi_card("Total Chunks RAG", f"{total_chunks:,}",
-                     "FAISS IndexFlatIP" if rag.ready else "RAG belum dimuat"),
+            kpi_card("Total Chunks RAG", f"{rag_chunks_count:,}",
+                     "FAISS IndexFlatIP" if rag_ready else "RAG belum dimuat"),
             unsafe_allow_html=True,
         )
 
@@ -699,16 +708,34 @@ elif page == "Status Sistem & Katalog Model":
         gemini_key = ""
         gemini_ok = False
 
-    # RAG assets
+    # RAG assets — load ringan tanpa SentenceTransformer untuk status audit
     with st.spinner("Mengaudit sistem..."):
-        rag = load_rag_assets()
+        from pathlib import Path as _P2
+        import json as _json2
+        _faiss_ok = _P2("rag_store/group_rag_faiss.index").exists()
+        _chunks_ok = _P2("rag_store/group_rag_chunks.parquet").exists()
+        _manifest_ok = _P2("rag_store/group_rag_manifest.json").exists()
+        _chunks_count = 0
+        _manifest_data = {}
+        if _chunks_ok:
+            try:
+                _chunks_count = len(pd.read_parquet("rag_store/group_rag_chunks.parquet"))
+            except Exception:
+                pass
+        if _manifest_ok:
+            try:
+                with open("rag_store/group_rag_manifest.json", encoding="utf-8") as _f:
+                    _manifest_data = _json2.load(_f)
+            except Exception:
+                pass
+        _rag_ready = _faiss_ok and _chunks_ok
 
     st.markdown("### Status API & RAG")
     api_rows = [
         {"Komponen": "GEMINI_API_KEY", "Status": badge("Dikonfigurasi", "green") if gemini_ok else badge("Belum dikonfigurasi", "red"), "Info": "Lihat secrets.toml"},
-        {"Komponen": "FAISS Index", "Status": badge("Siap", "green") if rag.ready else badge("Tidak tersedia", "red"), "Info": "rag_store/group_rag_faiss.index"},
-        {"Komponen": "Chunks Parquet", "Status": badge("Siap", "green") if rag.ready else badge("Tidak tersedia", "red"), "Info": f"{rag.total_chunks:,} chunks" if rag.ready else rag.error},
-        {"Komponen": "RAG Manifest", "Status": badge("Ada", "green") if rag.manifest else badge("Tidak ada", "amber"), "Info": str(list(rag.manifest.keys()))[:80] if rag.manifest else ""},
+        {"Komponen": "FAISS Index", "Status": badge("Siap", "green") if _faiss_ok else badge("Tidak tersedia", "red"), "Info": "rag_store/group_rag_faiss.index"},
+        {"Komponen": "Chunks Parquet", "Status": badge("Siap", "green") if _chunks_ok else badge("Tidak tersedia", "red"), "Info": f"{_chunks_count:,} chunks" if _chunks_ok else "File tidak ditemukan"},
+        {"Komponen": "RAG Manifest", "Status": badge("Ada", "green") if _manifest_data else badge("Tidak ada", "amber"), "Info": str(list(_manifest_data.keys()))[:80] if _manifest_data else ""},
     ]
     for row in api_rows:
         c1, c2, c3 = st.columns([3, 2, 5])
@@ -722,23 +749,23 @@ elif page == "Status Sistem & Katalog Model":
 
     st.markdown("### Katalog File Model")
     MODEL_FILES = [
-        ("Reza", "Text", "models/reza/vdisc_cnn_rf_artifact.joblib"),
-        ("Reza", "Text", "models/reza/vdisc_cnn_extractor.pt"),
-        ("Reza", "Document", "models/reza/arxiv_galke2022_artifact.joblib"),
-        ("Reza", "Document", "models/reza/arxiv_galke2022_widemlp.pt (via gdown)"),
-        ("Reza", "Image", "models/reza/webscreenshots_convnext_tiny_artifact.joblib"),
-        ("Reza", "Image", "models/reza/webscreenshots_convnext_tiny.pt (via gdown)"),
-        ("Rafli", "Text", "models/rafli/rafli_teks_bughub_model.joblib"),
-        ("Rafli", "Document", "models/rafli/rafli_document_tawos_ridge_model.joblib"),
-        ("Rafli", "Image", "models/rafli/rafli_image_dpdgpt_gbdt_model.joblib"),
-        ("Fahmud", "Text", "models/fahmud/Jira_LSTM_Model.pt"),
-        ("Fahmud", "Text", "models/fahmud/Jira_LSTM_Config.json"),
-        ("Fahmud", "Text", "models/fahmud/Modeling_06_1_Vocabulary.json"),
-        ("Fahmud", "Document", "models/fahmud/fahmud_doc_lda_modifikasi.joblib"),
-        ("Fahmud", "Image", "models/fahmud/standard_scaler.pkl"),
-        ("Fahmud", "Image", "models/fahmud/pca_95.pkl"),
-        ("Fahmud", "Image", "models/fahmud/kmeans_k2.pkl"),
-        ("Fahmud", "Image", "models/fahmud/kmeans_k28.pkl"),
+        ("Reza", "Text", "models/Reza/vdisc_cnn_rf_artifact.joblib"),
+        ("Reza", "Text", "models/Reza/vdisc_cnn_extractor.pt"),
+        ("Reza", "Document", "models/Reza/arxiv_galke2022_artifact.joblib"),
+        ("Reza", "Document", "models/Reza/arxiv_galke2022_widemlp.pt (via gdown)"),
+        ("Reza", "Image", "models/Reza/webscreenshots_convnext_tiny_artifact.joblib"),
+        ("Reza", "Image", "models/Reza/webscreenshots_convnext_tiny.pt (via gdown)"),
+        ("Rafli", "Text", "models/Rafli/rafli_teks_bughub_model.joblib"),
+        ("Rafli", "Document", "models/Rafli/rafli_document_tawos_ridge_model.joblib"),
+        ("Rafli", "Image", "models/Rafli/rafli_image_dpdgpt_gbdt_model.joblib"),
+        ("Fahmud", "Text", "models/Fahmud/Jira_LSTM_Model.pt"),
+        ("Fahmud", "Text", "models/Fahmud/Jira_LSTM_Config.json"),
+        ("Fahmud", "Text", "models/Fahmud/Modeling_06_1_Vocabulary.json"),
+        ("Fahmud", "Document", "models/Fahmud/fahmud_doc_lda_modifikasi.joblib"),
+        ("Fahmud", "Image", "models/Fahmud/standard_scaler.pkl"),
+        ("Fahmud", "Image", "models/Fahmud/pca_95.pkl"),
+        ("Fahmud", "Image", "models/Fahmud/kmeans_k2.pkl"),
+        ("Fahmud", "Image", "models/Fahmud/kmeans_k28.pkl"),
     ]
     RAG_FILES = [
         "rag_store/group_rag_faiss.index",
