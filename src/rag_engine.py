@@ -19,7 +19,7 @@ INDEX_PATH    = RAG_STORE_DIR / "group_rag_faiss.index"
 CHUNKS_PATH   = RAG_STORE_DIR / "group_rag_chunks.parquet"
 MANIFEST_PATH = RAG_STORE_DIR / "group_rag_manifest.json"
 DEFAULT_EMBED = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 
 def get_gemini_api_key() -> str:
