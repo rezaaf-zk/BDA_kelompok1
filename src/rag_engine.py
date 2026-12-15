@@ -98,15 +98,12 @@ def retrieve_context(
     return results
 
 
+FALLBACK_MODELS = ("gemini-2.5-flash-lite", "gemini-2.0-flash")
+
 def _call_gemini(
     prompt: str,
     model_name: str = DEFAULT_MODEL,
 ) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Panggil Gemini via SDK google-genai.
-    Mengembalikan (teks_jawaban, pesan_error).
-    Otomatis mengatur vertexai=True jika API key berawalan 'AQ.' (Vertex AI Express Mode).
-    """
     api_key = get_gemini_api_key()
     if not api_key or api_key.startswith("GANTI_DENGAN_"):
         return None, "GEMINI_API_KEY belum diatur di Streamlit Secrets atau .streamlit/secrets.toml."
@@ -116,26 +113,39 @@ def _call_gemini(
     except ImportError as e:
         return None, f"Package 'google-genai' belum terinstal ({e})."
 
-    is_vertex_key = api_key.startswith("AQ.")
-    try:
-        client = genai.Client(vertexai=is_vertex_key, api_key=api_key)
-        resp = client.models.generate_content(model=model_name, contents=prompt)
-        text = getattr(resp, "text", None)
-        if text and text.strip():
-            return text.strip(), None
-        return None, "Respons Gemini kosong (tidak ada teks yang dihasilkan)."
-    except Exception as primary_err:
-        if not is_vertex_key:
-            try:
-                client_fb = genai.Client(vertexai=False, api_key=api_key)
-                resp_fb = client_fb.models.generate_content(model="gemini-2.0-flash", contents=prompt)
-                text_fb = getattr(resp_fb, "text", None)
-                if text_fb and text_fb.strip():
-                    return text_fb.strip(), None
-            except Exception:
-                pass
-        return None, f"{type(primary_err).__name__}: {primary_err}"
+    errors: List[str] = []
+    candidate_models = [model_name] + [m for m in FALLBACK_MODELS if m != model_name]
 
+    # 1. Prioritas utama: Google AI Studio (vertexai=False) untuk semua format key (AIza maupun AQ.)
+    try:
+        client_studio = genai.Client(vertexai=False, api_key=api_key)
+        for m in candidate_models:
+            try:
+                resp = client_studio.models.generate_content(model=m, contents=prompt)
+                text = getattr(resp, "text", None)
+                if text and text.strip():
+                    return text.strip(), None
+                errors.append(f"AI Studio ({m}): respons kosong")
+            except Exception as e:
+                err_str = f"{type(e).__name__}: {e}"
+                errors.append(f"AI Studio ({m}): {err_str}")
+                if "API_KEY_INVALID" in err_str or "401" in err_str or "403" in err_str:
+                    break
+    except Exception as e:
+        errors.append(f"AI Studio init: {type(e).__name__}: {e}")
+
+    # 2. Cadangan: Vertex AI Express (vertexai=True) hanya jika AI Studio gagal
+    try:
+        client_vertex = genai.Client(vertexai=True, api_key=api_key)
+        resp_v = client_vertex.models.generate_content(model=model_name, contents=prompt)
+        text_v = getattr(resp_v, "text", None)
+        if text_v and text_v.strip():
+            return text_v.strip(), None
+        errors.append(f"Vertex AI ({model_name}): respons kosong")
+    except Exception as e:
+        errors.append(f"Vertex AI ({model_name}): {type(e).__name__}: {e}")
+
+    return None, " | ".join(errors[:2])
 
 def answer_rag_query(
     question: str,
