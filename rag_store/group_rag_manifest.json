@@ -1,0 +1,53 @@
+{
+  "version": "v2.0-Sequential-9Model-MaleVis",
+  "group": "Kelompok 1 (Reza, Rafli, Fahmud)",
+  "pipeline_mode": "Sequential Gated 9-Step + Unified Synthesis (Step 10)",
+  "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "embedding_dim": 384,
+  "total_chunks": 475,
+  "chunks_by_member": {
+    "Rafli (09030624071)": 168,
+    "Fahmud (09020624038)": 155,
+    "Reza (09020624041)": 148,
+    "Kelompok 1": 4
+  },
+  "chunks_by_modality": {
+    "Document": 170,
+    "Image": 161,
+    "Text": 140,
+    "Unified_Pipeline": 4
+  },
+  "chunks_by_type": {
+    "member_kb": 360,
+    "metrics_table": 74,
+    "model_config": 16,
+    "bda_report": 12,
+    "pyspark_summary": 9,
+    "pipeline_architecture": 4
+  },
+  "pyspark_unified_rows": 22268,
+  "pyspark_unified_files": [
+    "01_reza_text.parquet",
+    "02_reza_document.parquet",
+    "03_reza_image.parquet",
+    "04_rafli_text.parquet",
+    "05_rafli_document.parquet",
+    "06_rafli_image.parquet",
+    "07_fahmud_text.parquet",
+    "08_fahmud_document.parquet",
+    "09_fahmud_image.parquet"
+  ],
+  "excluded_legacy_keywords": [
+    "vins",
+    "dpdgpt",
+    "tawos",
+    "bughub",
+    "sip_dataset",
+    "docmine",
+    "rico-screen",
+    "_arsip_output_lama",
+    "backup",
+    "old_"
+  ],
+  "built_at": "2026-12-15 13:38:49"
+}
