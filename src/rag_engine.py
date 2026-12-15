@@ -1,18 +1,16 @@
 """
-Unified RAG Engine v2 (FAISS + Multilingual MiniLM + Gemini 2.5 Flash)
+Unified RAG Engine v2.1 (FAISS + Multilingual MiniLM + Gemini 2.5 Flash)
 Mendukung:
-1. Retrieval lintas 3 anggota:
-   - Reza (09020624041): Draper VDISC (Text), arXiv 11-Class (Document), WebScreenshots (Image)
-   - Rafli (09020624038): MaleVis 26-Class (Image), Unified Bug OO (Document), Issue Text Classifier (Text)
-   - Fahmud (09030624071): Technical Debt v2.0.1 (Document), GitHub Ticket Tagger (Text), WebSRC Multimodal (Image)
+1. Retrieval lintas 3 anggota (Reza, Rafli [MaleVis/UnifiedBug/Teks], Fahmud [TicketTagger/TDv2/WebSRC])
 2. Sintesis Akhir Terpadu Tahap 10 yang mengaitkan seluruh hasil Tahap 1 s.d. Tahap 9
+3. Deteksi otomatis API Key Google AI Studio (AIza...) & Vertex AI Express Mode (AQ....)
+   serta pelaporan error asli apabila panggilan API gagal.
 """
 from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-import numpy as np
+from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import streamlit as st
 
@@ -21,20 +19,33 @@ INDEX_PATH    = RAG_STORE_DIR / "group_rag_faiss.index"
 CHUNKS_PATH   = RAG_STORE_DIR / "group_rag_chunks.parquet"
 MANIFEST_PATH = RAG_STORE_DIR / "group_rag_manifest.json"
 DEFAULT_EMBED = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_MODEL = "gemini-2.5-flash"
 
 
 def get_gemini_api_key() -> str:
+    """Ambil GEMINI_API_KEY dari st.secrets (root atau section [gemini]) maupun env var."""
     try:
         if "GEMINI_API_KEY" in st.secrets:
             return str(st.secrets["GEMINI_API_KEY"]).strip()
+        if "gemini" in st.secrets and "api_key" in st.secrets["gemini"]:
+            return str(st.secrets["gemini"]["api_key"]).strip()
     except Exception:
         pass
     return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
+def get_gemini_status() -> Dict[str, Any]:
+    """Status koneksi konfigurasi API Key untuk indikator UI Tab RAG."""
+    key = get_gemini_api_key()
+    if not key or key.startswith("GANTI_DENGAN_"):
+        return {"configured": False, "mode": "Offline", "model": DEFAULT_MODEL}
+    key_type = "Vertex AI Express" if key.startswith("AQ.") else "Google AI Studio"
+    return {"configured": True, "mode": key_type, "model": DEFAULT_MODEL}
+
+
 @st.cache_resource(max_entries=1, show_spinner=False)
 def load_rag_resources():
-    manifest = {}
+    manifest: Dict[str, Any] = {}
     if MANIFEST_PATH.exists():
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
@@ -87,24 +98,43 @@ def retrieve_context(
     return results
 
 
-def _call_gemini(prompt: str, model_name: str = "gemini-2.5-flash") -> Optional[str]:
+def _call_gemini(
+    prompt: str,
+    model_name: str = DEFAULT_MODEL,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Panggil Gemini via SDK google-genai.
+    Mengembalikan (teks_jawaban, pesan_error).
+    Otomatis mengatur vertexai=True jika API key berawalan 'AQ.' (Vertex AI Express Mode).
+    """
     api_key = get_gemini_api_key()
-    if not api_key:
-        return None
+    if not api_key or api_key.startswith("GANTI_DENGAN_"):
+        return None, "GEMINI_API_KEY belum diatur di Streamlit Secrets atau .streamlit/secrets.toml."
+
     try:
         from google import genai
-        client = genai.Client(api_key=api_key)
+    except ImportError as e:
+        return None, f"Package 'google-genai' belum terinstal ({e})."
+
+    is_vertex_key = api_key.startswith("AQ.")
+    try:
+        client = genai.Client(vertexai=is_vertex_key, api_key=api_key)
         resp = client.models.generate_content(model=model_name, contents=prompt)
-        return resp.text
-    except Exception:
-        try:
-            import google.generativeai as genai_legacy
-            genai_legacy.configure(api_key=api_key)
-            model = genai_legacy.GenerativeModel(model_name)
-            resp = model.generate_content(prompt)
-            return resp.text
-        except Exception:
-            return None
+        text = getattr(resp, "text", None)
+        if text and text.strip():
+            return text.strip(), None
+        return None, "Respons Gemini kosong (tidak ada teks yang dihasilkan)."
+    except Exception as primary_err:
+        if not is_vertex_key:
+            try:
+                client_fb = genai.Client(vertexai=False, api_key=api_key)
+                resp_fb = client_fb.models.generate_content(model="gemini-2.0-flash", contents=prompt)
+                text_fb = getattr(resp_fb, "text", None)
+                if text_fb and text_fb.strip():
+                    return text_fb.strip(), None
+            except Exception:
+                pass
+        return None, f"{type(primary_err).__name__}: {primary_err}"
 
 
 def answer_rag_query(
@@ -140,21 +170,23 @@ KONTEKS KNOWLEDGE BASE (FAISS):
 PERTANYAAN PENGGUNA:
 {question}
 """
-    llm_answer = _call_gemini(prompt)
+    llm_answer, llm_error = _call_gemini(prompt)
     if llm_answer is None:
-        # Fallback deterministik jika GEMINI_API_KEY belum dipasang di secrets
         if hits:
             summary_lines = [
-                "*(Mode Offline/Retrieval-Only — tambahkan `GEMINI_API_KEY` di `.streamlit/secrets.toml` untuk generasi jawaban penuh)*\n",
+                f"*(Mode Retrieval-Only — panggilan Gemini gagal: `{llm_error}`)*\n",
                 "**Bukti Terdekat dari Unified RAG FAISS:**",
             ]
             for i, h in enumerate(hits[:4], 1):
-                summary_lines.append(f"{i}. **{h['source']}** (`{h['member']} · {h['modality']}`, skor `{h['score']:.3f}`): {h['text'][:320]}...")
+                summary_lines.append(
+                    f"{i}. **{h['source']}** (`{h['member']} · {h['modality']}`, skor `{h['score']:.3f}`): "
+                    f"{h['text'][:320]}..."
+                )
             llm_answer = "\n".join(summary_lines)
         else:
-            llm_answer = "Indeks RAG belum ditemukan di `rag_store/` dan `GEMINI_API_KEY` belum dikonfigurasi."
+            llm_answer = f"Indeks RAG belum ditemukan di `rag_store/` dan panggilan Gemini gagal (`{llm_error}`)."
 
-    return {"answer": llm_answer, "sources": hits}
+    return {"answer": llm_answer, "sources": hits, "llm_error": llm_error}
 
 
 def synthesize_9_stage_audit(
@@ -170,15 +202,13 @@ def synthesize_9_stage_audit(
         for k in sorted(pipeline_results.keys())
     )
     query_for_rag = (
-        f"Rekomendasi mitigasi untuk kerentanan kode VDISC {pipeline_results.get(1, {}).get('prediction', '')}, "
-        f"malware biner MaleVis {pipeline_results.get(2, {}).get('prediction', '')}, "
-        f"modul Unified Bug {pipeline_results.get(3, {}).get('prediction', '')}, "
+        f"Rekomendasi mitigasi untuk kerentanan {pipeline_results.get(1, {}).get('prediction', '')}, "
+        f"malware {pipeline_results.get(2, {}).get('prediction', '')}, "
+        f"bug {pipeline_results.get(3, {}).get('prediction', '')}, "
         f"technical debt {pipeline_results.get(4, {}).get('prediction', '')}, "
         f"tiket {pipeline_results.get(5, {}).get('prediction', '')}, "
-        f"eskalasi isu {pipeline_results.get(6, {}).get('prediction', '')}, "
-        f"domain riset arXiv {pipeline_results.get(7, {}).get('prediction', '')}, "
-        f"domain web WebScreenshots {pipeline_results.get(8, {}).get('prediction', '')}, "
-        f"verifikasi WebSRC {pipeline_results.get(9, {}).get('prediction', '')}"
+        f"domain riset {pipeline_results.get(7, {}).get('prediction', '')}, "
+        f"web {pipeline_results.get(8, {}).get('prediction', '')}"
     )
     hits = retrieve_context(query_for_rag, top_k=6)
     ctx_str = "\n".join(f"- [{h['source']}] {h['text'][:350]}" for h in hits)
@@ -186,7 +216,7 @@ def synthesize_9_stage_audit(
     prompt = f"""Anda adalah Arsitek Keamanan & Kualitas Perangkat Lunak Senior untuk Sistem Audit Terpadu 9 Model Kelompok 1.
 Berdasarkan hasil berantai 9 tahap di bawah ini, buatlah **Laporan Sintesis Eksekutif Terpadu** dalam bahasa Indonesia dengan format:
 1. **Ringkasan Status Gabungan** (jelaskan makna Composite Risk Index {composite_risk:.1f}/100).
-2. **Analisis Keterkaitan Lintas Tahap** (bagaimana hasil kode C/C++ VDISC Tahap 1 & biner MaleVis Tahap 2 berdampak ke kerawanan Unified Bug Tahap 3 & utang teknis Technical Debt v2.0.1 Tahap 4, triase tiket Ticket Tagger Tahap 5 & eskalasi isu Rafli Tahap 6, pemetaan riset arXiv Tahap 7, serta domain visual WebScreenshots Tahap 8 & verifikasi DOM WebSRC Tahap 9).
+2. **Analisis Keterkaitan Lintas Tahap** (bagaimana hasil kode C/C++ Tahap 1 & biner MaleVis Tahap 2 berdampak ke kerawanan bug Tahap 3, utang teknis Tahap 4, triase tiket Tahap 5–6, rekomendasi riset arXiv Tahap 7, dan integritas web Tahap 8–9).
 3. **Top 5 Aksi Perbaikan Prioritas** (konkret dan berurutan).
 
 HASIL LENGKAP 9 MODEL BERANTAI:
@@ -198,29 +228,20 @@ SKOR 4 PILAR RISIKO (0-100, semakin rendah semakin sehat):
 BUKTI BENCHMARK & KONTEKS RAG KELOMPOK 1:
 {ctx_str}
 """
-    llm_answer = _call_gemini(prompt)
+    llm_answer, llm_error = _call_gemini(prompt)
     if llm_answer is None:
-        status_txt = "KRITIS — Tunda Rilis" if composite_risk >= 65 else ("WASPADA — Perlu Perbaikan Terarah" if composite_risk >= 35 else "SEHAT — Siap Rilis")
-        p1_score = float(pillar_scores.get("Keamanan Kode & Biner", 0.0))
-        p2_score = float(pillar_scores.get("Kualitas Struktur & Technical Debt", 0.0))
-        p3_score = float(pillar_scores.get("Triase Isu & Pemetaan Solusi", 0.0))
-        p4_score = float(pillar_scores.get("Integritas Web & Antarmuka", 0.0))
-        s1_pred = pipeline_results.get(1, {}).get("prediction", "-")
-        s2_pred = pipeline_results.get(2, {}).get("prediction", "-")
-        s3_pred = pipeline_results.get(3, {}).get("prediction", "-")
-        s4_pred = pipeline_results.get(4, {}).get("prediction", "-")
-        s5_pred = pipeline_results.get(5, {}).get("prediction", "-")
-        s6_pred = pipeline_results.get(6, {}).get("prediction", "-")
-        s7_pred = pipeline_results.get(7, {}).get("prediction", "-")
-        s8_pred = pipeline_results.get(8, {}).get("prediction", "-")
-        s9_pred = pipeline_results.get(9, {}).get("prediction", "-")
+        status_txt = (
+            "KRITIS — Tunda Rilis"
+            if composite_risk >= 65
+            else ("WASPADA — Perlu Perbaikan Terarah" if composite_risk >= 35 else "SEHAT — Siap Rilis")
+        )
         llm_answer = f"""### Ringkasan Status Gabungan: **{status_txt}** (Composite Risk: `{composite_risk:.1f}/100`)
 
-1. **Pilar Keamanan Kode & Biner (Tahap 1–2):** Analisis Draper VDISC mendeteksi status `{s1_pred}` dan detektor biner MaleVis mengklasifikasikan sampel sebagai `{s2_pred}` (Skor Risiko Pilar: `{p1_score:.1f}/100`).
-2. **Pilar Kualitas Struktur & Technical Debt (Tahap 3–4):** Modul diklasifikasikan sebagai `{s3_pred}` (Unified Bug) dengan status commit `{s4_pred}` (Technical Debt v2.0.1) (Skor Risiko Pilar: `{p2_score:.1f}/100`).
-3. **Pilar Triase Isu & Pemetaan Solusi (Tahap 5–7):** Tiket diklasifikasikan sebagai `{s5_pred}` (GitHub Ticket Tagger) dan `{s6_pred}` (Rafli Issue Text), dengan referensi bidang riset `{s7_pred}` dari arXiv 11 Kelas (Skor Risiko Pilar: `{p3_score:.1f}/100`).
-4. **Pilar Integritas Web & Antarmuka (Tahap 8–9):** Antarmuka teridentifikasi pada domain `{s8_pred}` (WebScreenshots ConvNeXt-Tiny) dengan hasil verifikasi DOM WebSRC: `{s9_pred}` (Skor Risiko Pilar: `{p4_score:.1f}/100`).
+1. **Pilar Keamanan Kode & Biner (Tahap 1–2):** Analisis VDISC mendeteksi status `{pipeline_results[1]['prediction']}` dan detektor biner MaleVis mengklasifikasikan sampel sebagai `{pipeline_results[2]['prediction']}` (Skor Risiko Pilar 1: `{pillar_scores['Keamanan Kode & Biner']:.1f}/100`).
+2. **Pilar Kualitas Struktur & Utang Teknis (Tahap 3–4):** Modul diklasifikasikan `{pipeline_results[3]['prediction']}` (Unified Bug) dengan status commit `{pipeline_results[4]['prediction']}` (Technical Debt v2.0.1) (Skor Risiko Pilar 2: `{pillar_scores['Kualitas Struktur & Technical Debt']:.1f}/100`).
+3. **Pilar Triase Isu & Pemetaan Riset (Tahap 5–7):** Tiket diklasifikasikan sebagai `{pipeline_results[5]['prediction']}` (Ticket Tagger) dan `{pipeline_results[6]['prediction']}` (Rafli Issue Model), dengan referensi bidang ilmu utama `{pipeline_results[7]['prediction']}` dari arXiv (Skor Risiko Pilar 3: `{pillar_scores['Triase Isu & Pemetaan Solusi']:.1f}/100`).
+4. **Pilar Integritas Web & DOM (Tahap 8–9):** Antarmuka teridentifikasi pada domain `{pipeline_results[8]['prediction']}` (WebScreenshots) dengan hasil verifikasi WebSRC: `{pipeline_results[9]['prediction']}` (Skor Risiko Pilar 4: `{pillar_scores['Integritas Web & Antarmuka']:.1f}/100`).
 
-*(Mode Offline/Retrieval-Only — pastikan `GEMINI_API_KEY` valid di `.streamlit/secrets.toml` untuk menghasilkan narasi sintesis lanjutan berbasis Gemini 2.5 Flash.)*"""
+*(Mode Sintesis Deterministik — panggilan Gemini gagal: `{llm_error}`)*"""
 
-    return {"synthesis": llm_answer, "sources": hits}
+    return {"synthesis": llm_answer, "sources": hits, "llm_error": llm_error}
