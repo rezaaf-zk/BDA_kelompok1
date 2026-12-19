@@ -1,5 +1,5 @@
 # src/rag_engine.py
-"""Unified RAG Engine (FAISS IndexFlatIP + MiniLM-L12-v2 + Gemini API + Session Context)."""
+"""Unified RAG Engine (FAISS IndexFlatIP + MiniLM-L12-v2 + Gemini 3.5 Flash-Lite)."""
 from __future__ import annotations
 
 import json
@@ -16,10 +16,11 @@ CHUNKS_PATH = "rag_store/group_rag_chunks.parquet"
 MANIFEST_PATH = "rag_store/group_rag_manifest.json"
 EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
+# Model utama: Gemini 3.5 Flash-Lite (sesuai spesifikasi API terbaru, tanpa parameter deprecated)
 DEFAULT_GEMINI_MODELS = [
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
 ]
 
 
@@ -150,6 +151,7 @@ def _call_gemini(prompt: str) -> Tuple[Optional[str], str]:
     last_err = ""
     for model_name in _get_candidate_models():
         try:
+            # Tidak menyertakan temperature/top_p/top_k karena deprecated pada Gemini 3.5+
             resp = client.models.generate_content(model=model_name, contents=prompt)
             text = (getattr(resp, "text", None) or "").strip()
             if text:
@@ -176,7 +178,7 @@ def generate_rag_answer(
         "Kamu adalah asisten analitik Kelompok 1 BDA (Reza 09020624041, Rafli 09020624038, Fahmud 09030624071). "
         "Jawab berdasarkan bukti FAISS dan konteks sesi aktif di bawah ini. "
         "Kutip sumber dengan format [Sumber N] bila menggunakan bukti FAISS. "
-        "Jawab dalam Bahasa Indonesia yang jelas, konkret, dan terstruktur.\n\n"
+        "Jawab dalam Bahasa Indonesia yang jelas, ringkas, konkret, dan terstruktur.\n\n"
         f"Bukti FAISS:\n{faiss_ctx}"
         f"{active_ctx}\n\n"
         f"Pertanyaan Pengguna: {query}\n\nJawaban:"
@@ -206,8 +208,8 @@ def generate_rag_answer(
 def synthesize_fusion_report(
     assets: RAGAssets,
     composite: Dict[str, Any],
-) -> Tuple[str, List[Dict[str, Any]], bool]:
-    """Sintesis eksekutif otomatis untuk Panel Akhir (Late Fusion 4 Pilar / 9 Model)."""
+) -> Tuple[str, List[Dict[str, Any]], bool, str]:
+    """Sintesis eksekutif otomatis untuk Penggabungan Akhir (Late Fusion 4 Pilar / 9 Model)."""
     summary_lines = [
         f"Composite Risk Index: {composite['composite_risk']:.2f}/100 | Health Score: {composite['health_score']:.2f}/100",
         f"Status Rilis: {composite['verdict']}",
@@ -231,9 +233,9 @@ def synthesize_fusion_report(
 
     prompt = (
         "Kamu adalah Lead Software Quality & Security Architect untuk Kelompok 1 BDA. "
-        "Susun sintesis eksekutif singkat (maksimal 3 bagian: 1. Diagnosis Lintas 4 Panel, "
-        "2. Keterkaitan Temuan Antar Anggota Reza-Rafli-Fahmud, 3. Tiga Prioritas Perbaikan Konkret) "
-        "berdasarkan hasil penggabungan 9 model dan bukti FAISS berikut.\n\n"
+        "Susun sintesis eksekutif singkat dalam 3 bagian bernomor: "
+        "(1) Diagnosis Lintas 4 Panel, (2) Keterkaitan Temuan Reza–Rafli–Fahmud, "
+        "dan (3) Tiga Prioritas Perbaikan Konkret berdasarkan hasil 9 model dan bukti FAISS berikut.\n\n"
         f"Hasil Penggabungan 4 Panel (9 Model):\n{session_ctx}\n\n"
         "Bukti Referensi FAISS:\n"
         + "\n".join(f"[Sumber {r['rank']}] ({r['member']}): {r['text'][:320]}" for r in retrieved)
@@ -241,18 +243,18 @@ def synthesize_fusion_report(
 
     answer, info = _call_gemini(prompt)
     if answer:
-        return answer, retrieved, True
+        return answer, retrieved, True, info
 
     p = composite["pillar_scores"]
     highest = max(p.items(), key=lambda kv: kv[1])
     pillar_names = {
-        "P1": "(Keamanan Kode & Biner — Reza & Rafli)",
-        "P2": "(Struktur Modul & Technical Debt — Rafli & Fahmud)",
-        "P3": "(Triase Tiket, Eskalasi & Riset — Fahmud, Rafli & Reza)",
-        "P4": "(Visual Web & Verifikasi DOM — Reza & Fahmud)",
+        "P1": "Panel 1 (Keamanan Kode & Biner — Reza & Rafli)",
+        "P2": "Panel 2 (Struktur Modul & Technical Debt — Rafli & Fahmud)",
+        "P3": "Panel 3 (Triase Tiket, Eskalasi & Riset — Fahmud, Rafli & Reza)",
+        "P4": "Panel 4 (Visual Web & Verifikasi DOM — Reza & Fahmud)",
     }
     fallback = (
-        f"### Sintesis Deterministik Terpadu *(Gemini fallback: {info})*\n\n"
+        f"#### Sintesis Deterministik Terpadu *(Fallback: {info})*\n\n"
         f"**1. Ringkasan Eksekutif:** Sistem mencatat **Composite Risk Index {composite['composite_risk']:.2f}/100** "
         f"(**Health Score {composite['health_score']:.2f}/100**) dengan status **{composite['verdict']}**.\n\n"
         f"**2. Titik Risiko Tertinggi:** Kontribusi risiko terbesar berasal dari **{pillar_names[highest[0]]}** "
@@ -260,6 +262,6 @@ def synthesize_fusion_report(
         "**3. Prioritas Mitigasi:**\n"
         "1. Audit fungsi C/C++ berisiko memori (ganti `strcpy`/`sprintf` ke varian aman) dan verifikasi pola biner MaleVis.\n"
         "2. Lakukan *refactoring* pada modul *bug-prone* dan turunkan *SQALE technical debt* sebelum rilis.\n"
-        "3. Tindak lanjuti tiket prioritas mengacu pada domain riset arXiv yang dipetakan serta verifikasi elemen DOM WebSRC."
+        "3. Tindak lanjuti tiket prioritas mengacu pada domain riset arXiv serta verifikasi elemen DOM WebSRC."
     )
-    return fallback, retrieved, False
+    return fallback, retrieved, False, info
