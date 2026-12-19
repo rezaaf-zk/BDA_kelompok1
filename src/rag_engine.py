@@ -1,257 +1,265 @@
-"""
-Unified RAG Engine v2.1 (FAISS + Multilingual MiniLM + Gemini 2.5 Flash)
-Mendukung:
-1. Retrieval lintas 3 anggota (Reza, Rafli [MaleVis/UnifiedBug/Teks], Fahmud [TicketTagger/TDv2/WebSRC])
-2. Sintesis Akhir Terpadu Tahap 10 yang mengaitkan seluruh hasil Tahap 1 s.d. Tahap 9
-3. Deteksi otomatis API Key Google AI Studio (AIza...) & Vertex AI Express Mode (AQ....)
-   serta pelaporan error asli apabila panggilan API gagal.
-"""
+# src/rag_engine.py
+"""Unified RAG Engine (FAISS IndexFlatIP + MiniLM-L12-v2 + Gemini API + Session Context)."""
 from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
 import pandas as pd
 import streamlit as st
 
-RAG_STORE_DIR = Path("rag_store")
-INDEX_PATH    = RAG_STORE_DIR / "group_rag_faiss.index"
-CHUNKS_PATH   = RAG_STORE_DIR / "group_rag_chunks.parquet"
-MANIFEST_PATH = RAG_STORE_DIR / "group_rag_manifest.json"
-DEFAULT_EMBED = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+FAISS_INDEX_PATH = "rag_store/group_rag_faiss.index"
+CHUNKS_PATH = "rag_store/group_rag_chunks.parquet"
+MANIFEST_PATH = "rag_store/group_rag_manifest.json"
+EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+DEFAULT_GEMINI_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+]
 
 
-def get_gemini_api_key() -> str:
-    """Ambil GEMINI_API_KEY dari st.secrets (root atau section [gemini]) maupun env var."""
+class RAGAssets:
+    def __init__(self) -> None:
+        self.index = None
+        self.chunks_df: Optional[pd.DataFrame] = None
+        self.manifest: Dict[str, Any] = {}
+        self.embedder = None
+        self.ready: bool = False
+        self.error: str = ""
+        self.total_chunks: int = 0
+
+
+@st.cache_resource(show_spinner=False)
+def load_rag_assets() -> RAGAssets:
+    assets = RAGAssets()
+    missing = [p for p in [FAISS_INDEX_PATH, CHUNKS_PATH, MANIFEST_PATH] if not Path(p).exists()]
+    if missing:
+        assets.error = f"File RAG tidak ditemukan: {', '.join(missing)}"
+        return assets
+
     try:
-        if "GEMINI_API_KEY" in st.secrets:
-            return str(st.secrets["GEMINI_API_KEY"]).strip()
-        if "gemini" in st.secrets and "api_key" in st.secrets["gemini"]:
-            return str(st.secrets["gemini"]["api_key"]).strip()
-    except Exception:
-        pass
-    return os.environ.get("GEMINI_API_KEY", "").strip()
+        import faiss
+        assets.index = faiss.read_index(FAISS_INDEX_PATH)
+        assets.chunks_df = pd.read_parquet(CHUNKS_PATH)
+        assets.total_chunks = len(assets.chunks_df)
+        assets.manifest = json.loads(Path(MANIFEST_PATH).read_text(encoding="utf-8"))
+        import torch
+        torch.set_num_threads(2)
+        from sentence_transformers import SentenceTransformer
+        model_name = assets.manifest.get("embedding_model", EMBED_MODEL)
+        assets.embedder = SentenceTransformer(model_name, device="cpu")
+        assets.ready = True
+    except Exception as exc:
+        assets.error = f"Gagal memuat aset RAG: {exc}"
+    return assets
 
 
-def get_gemini_status() -> Dict[str, Any]:
-    """Status koneksi konfigurasi API Key untuk indikator UI Tab RAG."""
-    key = get_gemini_api_key()
-    if not key or key.startswith("GANTI_DENGAN_"):
-        return {"configured": False, "mode": "Offline", "model": DEFAULT_MODEL}
-    key_type = "Vertex AI Express" if key.startswith("AQ.") else "Google AI Studio"
-    return {"configured": True, "mode": key_type, "model": DEFAULT_MODEL}
+def _match_text(row_val: str, filter_val: str) -> bool:
+    rv = str(row_val).strip().lower().replace("_", " ").replace("-", " ")
+    fv = str(filter_val).strip().lower().replace("_", " ").replace("-", " ")
+    return (fv in rv) or (rv in fv)
 
 
-@st.cache_resource(max_entries=1, show_spinner=False)
-def load_rag_resources():
-    manifest: Dict[str, Any] = {}
-    if MANIFEST_PATH.exists():
-        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-
-    if not INDEX_PATH.exists() or not CHUNKS_PATH.exists():
-        return None, None, None, manifest
-
-    import faiss
-    from sentence_transformers import SentenceTransformer
-
-    embed_name = manifest.get("embedding_model", DEFAULT_EMBED)
-    index = faiss.read_index(str(INDEX_PATH))
-    df_chunks = pd.read_parquet(CHUNKS_PATH)
-    embedder = SentenceTransformer(embed_name, device="cpu")
-    return index, df_chunks, embedder, manifest
-
-
-def retrieve_context(
+def search_faiss(
+    assets: RAGAssets,
     query: str,
     top_k: int = 6,
-    member_filter: Optional[str] = None,
-    modality_filter: Optional[str] = None,
+    filter_member: str = "Semua",
+    filter_modality: str = "Semua",
 ) -> List[Dict[str, Any]]:
-    index, df_chunks, embedder, _ = load_rag_resources()
-    if index is None or df_chunks is None or embedder is None:
+    if not assets.ready or not query.strip():
         return []
 
-    qv = embedder.encode([query], normalize_embeddings=True).astype("float32")
-    search_k = min(len(df_chunks), max(top_k * 5, 30))
-    scores, idxs = index.search(qv, search_k)
+    q_vec = assets.embedder.encode(
+        [query], normalize_embeddings=True, show_progress_bar=False
+    ).astype(np.float32)
 
+    has_filter = (filter_member != "Semua") or (filter_modality != "Semua")
+    search_k = min(max(top_k * 30, 200), assets.total_chunks) if has_filter else min(max(top_k * 4, 20), assets.total_chunks)
+    scores, indices = assets.index.search(q_vec, search_k)
+
+    df = assets.chunks_df
     results: List[Dict[str, Any]] = []
-    for sc, ix in zip(scores[0], idxs[0]):
-        if ix < 0 or ix >= len(df_chunks):
+    for score, idx in zip(scores[0], indices[0]):
+        if idx < 0 or idx >= len(df):
             continue
-        row = df_chunks.iloc[int(ix)]
-        if member_filter and member_filter != "Semua" and member_filter.lower() not in str(row["member"]).lower():
+        row = df.iloc[int(idx)]
+        mem = str(row.get("member", row.get("member_name", "")))
+        mod = str(row.get("modality", ""))
+        src_type = str(row.get("chunk_type", row.get("source_type", row.get("type", ""))))
+
+        if filter_member != "Semua" and not _match_text(mem, filter_member):
             continue
-        if modality_filter and modality_filter != "Semua" and modality_filter.lower() != str(row["modality"]).lower():
+        if filter_modality != "Semua" and mod.strip().lower() != filter_modality.strip().lower():
             continue
+
         results.append({
-            "score": float(sc),
-            "member": str(row.get("member", "")),
-            "modality": str(row.get("modality", "")),
+            "rank": len(results) + 1,
+            "text": str(row.get("text", row.get("chunk_text", ""))),
+            "score": float(score),
+            "member": mem,
+            "modality": mod,
+            "source_type": src_type,
             "source": str(row.get("source", "")),
-            "chunk_type": str(row.get("chunk_type", "")),
-            "text": str(row.get("text", "")),
         })
         if len(results) >= top_k:
             break
     return results
 
 
-FALLBACK_MODELS = ("gemini-2.5-flash-lite", "gemini-2.0-flash")
+def _get_gemini_api_key() -> str:
+    try:
+        key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        if key:
+            return key
+    except Exception:
+        pass
+    return os.environ.get("GEMINI_API_KEY", "").strip()
 
-def _call_gemini(
-    prompt: str,
-    model_name: str = DEFAULT_MODEL,
-) -> Tuple[Optional[str], Optional[str]]:
-    api_key = get_gemini_api_key()
-    if not api_key or api_key.startswith("GANTI_DENGAN_"):
-        return None, "GEMINI_API_KEY belum diatur di Streamlit Secrets atau .streamlit/secrets.toml."
+
+def _get_candidate_models() -> List[str]:
+    models: List[str] = []
+    try:
+        cfg = str(st.secrets.get("GEMINI_MODEL", "")).strip()
+        if cfg:
+            models.append(cfg)
+    except Exception:
+        pass
+    for m in DEFAULT_GEMINI_MODELS:
+        if m not in models:
+            models.append(m)
+    return models
+
+
+def _call_gemini(prompt: str) -> Tuple[Optional[str], str]:
+    api_key = _get_gemini_api_key()
+    if not api_key or "GANTI_DENGAN" in api_key:
+        return None, "GEMINI_API_KEY belum dikonfigurasi"
 
     try:
         from google import genai
-    except ImportError as e:
-        return None, f"Package 'google-genai' belum terinstal ({e})."
+        client = genai.Client(api_key=api_key)
+    except Exception as exc:
+        return None, f"SDK google-genai error: {exc}"
 
-    errors: List[str] = []
-    candidate_models = [model_name] + [m for m in FALLBACK_MODELS if m != model_name]
+    last_err = ""
+    for model_name in _get_candidate_models():
+        try:
+            resp = client.models.generate_content(model=model_name, contents=prompt)
+            text = (getattr(resp, "text", None) or "").strip()
+            if text:
+                return text, model_name
+        except Exception as exc:
+            last_err = f"{model_name}: {type(exc).__name__}"
+    return None, last_err or "Tidak ada model Gemini yang merespons"
 
-    # 1. Prioritas utama: Google AI Studio (vertexai=False) untuk semua format key (AIza maupun AQ.)
-    try:
-        client_studio = genai.Client(vertexai=False, api_key=api_key)
-        for m in candidate_models:
-            try:
-                resp = client_studio.models.generate_content(model=m, contents=prompt)
-                text = getattr(resp, "text", None)
-                if text and text.strip():
-                    return text.strip(), None
-                errors.append(f"AI Studio ({m}): respons kosong")
-            except Exception as e:
-                err_str = f"{type(e).__name__}: {e}"
-                errors.append(f"AI Studio ({m}): {err_str}")
-                if "API_KEY_INVALID" in err_str or "401" in err_str or "403" in err_str:
-                    break
-    except Exception as e:
-        errors.append(f"AI Studio init: {type(e).__name__}: {e}")
 
-    # 2. Cadangan: Vertex AI Express (vertexai=True) hanya jika AI Studio gagal
-    try:
-        client_vertex = genai.Client(vertexai=True, api_key=api_key)
-        resp_v = client_vertex.models.generate_content(model=model_name, contents=prompt)
-        text_v = getattr(resp_v, "text", None)
-        if text_v and text_v.strip():
-            return text_v.strip(), None
-        errors.append(f"Vertex AI ({model_name}): respons kosong")
-    except Exception as e:
-        errors.append(f"Vertex AI ({model_name}): {type(e).__name__}: {e}")
+def generate_rag_answer(
+    query: str,
+    retrieved: List[Dict[str, Any]],
+    session_context: str = "",
+) -> Tuple[str, bool, str]:
+    """Hasilkan jawaban RAG berbasis bukti FAISS + konteks sesi 4 Panel aktif."""
+    context_blocks = [
+        f"[Sumber {item['rank']}] ({item['member']} · {item['modality']} · {item['source_type']} · sim={item['score']:.4f})\n{item['text']}"
+        for item in retrieved
+    ]
+    faiss_ctx = "\n\n".join(context_blocks) if context_blocks else "(Tidak ada potongan FAISS yang cocok.)"
+    active_ctx = f"\n\nKonteks Sesi Analisis 4 Panel Aktif:\n{session_context}" if session_context.strip() else ""
 
-    return None, " | ".join(errors[:2])
-
-def answer_rag_query(
-    question: str,
-    pipeline_results: Optional[Dict[int, Dict[str, Any]]] = None,
-    top_k: int = 6,
-) -> Dict[str, Any]:
-    hits = retrieve_context(question, top_k=top_k)
-    context_block = "\n".join(
-        f"[{i+1}] ({h['member']} | {h['modality']} | {h['source']}, sim={h['score']:.3f}): {h['text']}"
-        for i, h in enumerate(hits)
+    prompt = (
+        "Kamu adalah asisten analitik Kelompok 1 BDA (Reza 09020624041, Rafli 09020624038, Fahmud 09030624071). "
+        "Jawab berdasarkan bukti FAISS dan konteks sesi aktif di bawah ini. "
+        "Kutip sumber dengan format [Sumber N] bila menggunakan bukti FAISS. "
+        "Jawab dalam Bahasa Indonesia yang jelas, konkret, dan terstruktur.\n\n"
+        f"Bukti FAISS:\n{faiss_ctx}"
+        f"{active_ctx}\n\n"
+        f"Pertanyaan Pengguna: {query}\n\nJawaban:"
     )
 
-    pipeline_block = ""
-    if pipeline_results:
-        lines = []
-        for step_num in sorted(pipeline_results.keys()):
-            r = pipeline_results[step_num]
+    answer, info = _call_gemini(prompt)
+    if answer:
+        return answer, True, info
+
+    lines = [
+        f"**Mode Retrieval-Only** *(Gemini API tidak aktif: {info})*\n",
+        f"Pertanyaan: *{query}*",
+    ]
+    if retrieved:
+        lines.append("\nBukti terdekat dari FAISS Kelompok 1:")
+        for item in retrieved[:4]:
+            snippet = item["text"][:300].replace("\n", " ")
             lines.append(
-                f"- Tahap {step_num} ({r.get('stage_name')}): Prediksi={r.get('prediction')}, "
-                f"Confidence={r.get('confidence', 0):.1%}, RiskScore={r.get('risk_score', 0)*100:.1f}/100 | "
-                f"Detail={r.get('detail', '-')}"
+                f"- **[Sumber {item['rank']}]** (`sim={item['score']:.4f}`, "
+                f"{item['member']} · {item['modality']}): {snippet}..."
             )
-        pipeline_block = "\n\nHASIL AUDIT BERANTAI SESI AKTIF:\n" + "\n".join(lines)
-
-    prompt = f"""Anda adalah Asisten AI Audit Perangkat Lunak & Web Terpadu Kelompok 1 (Reza, Rafli, Fahmud).
-Jawab pertanyaan pengguna dalam bahasa Indonesia yang jernih, terstruktur, dan berbasis bukti nyata dari konteks RAG serta hasil audit berantai. Jangan mengarang angka metrik.
-
-KONTEKS KNOWLEDGE BASE (FAISS):
-{context_block if context_block else "(Indeks FAISS belum dimuat — gunakan hasil audit aktif di bawah.)"}
-{pipeline_block}
-
-PERTANYAAN PENGGUNA:
-{question}
-"""
-    llm_answer, llm_error = _call_gemini(prompt)
-    if llm_answer is None:
-        if hits:
-            summary_lines = [
-                f"*(Mode Retrieval-Only — panggilan Gemini gagal: `{llm_error}`)*\n",
-                "**Bukti Terdekat dari Unified RAG FAISS:**",
-            ]
-            for i, h in enumerate(hits[:4], 1):
-                summary_lines.append(
-                    f"{i}. **{h['source']}** (`{h['member']} · {h['modality']}`, skor `{h['score']:.3f}`): "
-                    f"{h['text'][:320]}..."
-                )
-            llm_answer = "\n".join(summary_lines)
-        else:
-            llm_answer = f"Indeks RAG belum ditemukan di `rag_store/` dan panggilan Gemini gagal (`{llm_error}`)."
-
-    return {"answer": llm_answer, "sources": hits, "llm_error": llm_error}
+    else:
+        lines.append("\nBelum ada potongan referensi FAISS yang cocok. Coba ubah filter ke **Semua**.")
+    return "\n".join(lines), False, info
 
 
-def synthesize_9_stage_audit(
-    pipeline_results: Dict[int, Dict[str, Any]],
-    pillar_scores: Dict[str, float],
-    composite_risk: float,
-) -> Dict[str, Any]:
-    """Menghasilkan diagnosis akhir terpadu Tahap 10 yang mengaitkan seluruh 9 model + bukti FAISS."""
-    ordered_summary = "\n".join(
-        f"Tahap {k} [{pipeline_results[k]['stage_name']}]: "
-        f"Prediksi={pipeline_results[k]['prediction']} | Conf={pipeline_results[k]['confidence']:.1%} | "
-        f"Risk={pipeline_results[k]['risk_score']*100:.1f}/100 | Catatan={pipeline_results[k]['detail']}"
-        for k in sorted(pipeline_results.keys())
-    )
-    query_for_rag = (
-        f"Rekomendasi mitigasi untuk kerentanan {pipeline_results.get(1, {}).get('prediction', '')}, "
-        f"malware {pipeline_results.get(2, {}).get('prediction', '')}, "
-        f"bug {pipeline_results.get(3, {}).get('prediction', '')}, "
-        f"technical debt {pipeline_results.get(4, {}).get('prediction', '')}, "
-        f"tiket {pipeline_results.get(5, {}).get('prediction', '')}, "
-        f"domain riset {pipeline_results.get(7, {}).get('prediction', '')}, "
-        f"web {pipeline_results.get(8, {}).get('prediction', '')}"
-    )
-    hits = retrieve_context(query_for_rag, top_k=6)
-    ctx_str = "\n".join(f"- [{h['source']}] {h['text'][:350]}" for h in hits)
-
-    prompt = f"""Anda adalah Arsitek Keamanan & Kualitas Perangkat Lunak Senior untuk Sistem Audit Terpadu 9 Model Kelompok 1.
-Berdasarkan hasil berantai 9 tahap di bawah ini, buatlah **Laporan Sintesis Eksekutif Terpadu** dalam bahasa Indonesia dengan format:
-1. **Ringkasan Status Gabungan** (jelaskan makna Composite Risk Index {composite_risk:.1f}/100).
-2. **Analisis Keterkaitan Lintas Tahap** (bagaimana hasil kode C/C++ Tahap 1 & biner MaleVis Tahap 2 berdampak ke kerawanan bug Tahap 3, utang teknis Tahap 4, triase tiket Tahap 5–6, rekomendasi riset arXiv Tahap 7, dan integritas web Tahap 8–9).
-3. **Top 5 Aksi Perbaikan Prioritas** (konkret dan berurutan).
-
-HASIL LENGKAP 9 MODEL BERANTAI:
-{ordered_summary}
-
-SKOR 4 PILAR RISIKO (0-100, semakin rendah semakin sehat):
-{json.dumps(pillar_scores, indent=2)}
-
-BUKTI BENCHMARK & KONTEKS RAG KELOMPOK 1:
-{ctx_str}
-"""
-    llm_answer, llm_error = _call_gemini(prompt)
-    if llm_answer is None:
-        status_txt = (
-            "KRITIS — Tunda Rilis"
-            if composite_risk >= 65
-            else ("WASPADA — Perlu Perbaikan Terarah" if composite_risk >= 35 else "SEHAT — Siap Rilis")
+def synthesize_fusion_report(
+    assets: RAGAssets,
+    composite: Dict[str, Any],
+) -> Tuple[str, List[Dict[str, Any]], bool]:
+    """Sintesis eksekutif otomatis untuk Panel Akhir (Late Fusion 4 Pilar / 9 Model)."""
+    summary_lines = [
+        f"Composite Risk Index: {composite['composite_risk']:.2f}/100 | Health Score: {composite['health_score']:.2f}/100",
+        f"Status Rilis: {composite['verdict']}",
+        f"Panel 1 (Keamanan Kode & Biner, 35%): {composite['pillar_scores']['P1']:.2f}",
+        f"Panel 2 (Struktur & Technical Debt, 30%): {composite['pillar_scores']['P2']:.2f}",
+        f"Panel 3 (Triase Tiket & Riset, 20%): {composite['pillar_scores']['P3']:.2f}",
+        f"Panel 4 (Visual Web & DOM, 15%): {composite['pillar_scores']['P4']:.2f}",
+    ]
+    for row in composite.get("models_table", []):
+        summary_lines.append(
+            f"- {row['No']}. {row['Model']} ({row['Anggota']}): Prediksi={row['Prediksi']}, "
+            f"Confidence={row['Confidence']}, Risk={row['Risk (0-100)']}"
         )
-        llm_answer = f"""### Ringkasan Status Gabungan: **{status_txt}** (Composite Risk: `{composite_risk:.1f}/100`)
+    session_ctx = "\n".join(summary_lines)
 
-1. **Pilar Keamanan Kode & Biner (Tahap 1–2):** Analisis VDISC mendeteksi status `{pipeline_results[1]['prediction']}` dan detektor biner MaleVis mengklasifikasikan sampel sebagai `{pipeline_results[2]['prediction']}` (Skor Risiko Pilar 1: `{pillar_scores['Keamanan Kode & Biner']:.1f}/100`).
-2. **Pilar Kualitas Struktur & Utang Teknis (Tahap 3–4):** Modul diklasifikasikan `{pipeline_results[3]['prediction']}` (Unified Bug) dengan status commit `{pipeline_results[4]['prediction']}` (Technical Debt v2.0.1) (Skor Risiko Pilar 2: `{pillar_scores['Kualitas Struktur & Technical Debt']:.1f}/100`).
-3. **Pilar Triase Isu & Pemetaan Riset (Tahap 5–7):** Tiket diklasifikasikan sebagai `{pipeline_results[5]['prediction']}` (Ticket Tagger) dan `{pipeline_results[6]['prediction']}` (Rafli Issue Model), dengan referensi bidang ilmu utama `{pipeline_results[7]['prediction']}` dari arXiv (Skor Risiko Pilar 3: `{pillar_scores['Triase Isu & Pemetaan Solusi']:.1f}/100`).
-4. **Pilar Integritas Web & DOM (Tahap 8–9):** Antarmuka teridentifikasi pada domain `{pipeline_results[8]['prediction']}` (WebScreenshots) dengan hasil verifikasi WebSRC: `{pipeline_results[9]['prediction']}` (Skor Risiko Pilar 4: `{pillar_scores['Integritas Web & Antarmuka']:.1f}/100`).
+    rag_query = (
+        "rekomendasi mitigasi kerentanan kode VDISC malware MaleVis bug-prone technical debt "
+        "triase tiket arXiv domain web WebSRC"
+    )
+    retrieved = search_faiss(assets, rag_query, top_k=6) if assets.ready else []
 
-*(Mode Sintesis Deterministik — panggilan Gemini gagal: `{llm_error}`)*"""
+    prompt = (
+        "Kamu adalah Lead Software Quality & Security Architect untuk Kelompok 1 BDA. "
+        "Susun sintesis eksekutif singkat (maksimal 3 bagian: 1. Diagnosis Lintas 4 Panel, "
+        "2. Keterkaitan Temuan Antar Anggota Reza-Rafli-Fahmud, 3. Tiga Prioritas Perbaikan Konkret) "
+        "berdasarkan hasil penggabungan 9 model dan bukti FAISS berikut.\n\n"
+        f"Hasil Penggabungan 4 Panel (9 Model):\n{session_ctx}\n\n"
+        "Bukti Referensi FAISS:\n"
+        + "\n".join(f"[Sumber {r['rank']}] ({r['member']}): {r['text'][:320]}" for r in retrieved)
+    )
 
-    return {"synthesis": llm_answer, "sources": hits, "llm_error": llm_error}
+    answer, info = _call_gemini(prompt)
+    if answer:
+        return answer, retrieved, True
+
+    p = composite["pillar_scores"]
+    highest = max(p.items(), key=lambda kv: kv[1])
+    pillar_names = {
+        "P1": "(Keamanan Kode & Biner — Reza & Rafli)",
+        "P2": "(Struktur Modul & Technical Debt — Rafli & Fahmud)",
+        "P3": "(Triase Tiket, Eskalasi & Riset — Fahmud, Rafli & Reza)",
+        "P4": "(Visual Web & Verifikasi DOM — Reza & Fahmud)",
+    }
+    fallback = (
+        f"### Sintesis Deterministik Terpadu *(Gemini fallback: {info})*\n\n"
+        f"**1. Ringkasan Eksekutif:** Sistem mencatat **Composite Risk Index {composite['composite_risk']:.2f}/100** "
+        f"(**Health Score {composite['health_score']:.2f}/100**) dengan status **{composite['verdict']}**.\n\n"
+        f"**2. Titik Risiko Tertinggi:** Kontribusi risiko terbesar berasal dari **{pillar_names[highest[0]]}** "
+        f"dengan skor **{highest[1]:.2f}/100**.\n\n"
+        "**3. Prioritas Mitigasi:**\n"
+        "1. Audit fungsi C/C++ berisiko memori (ganti `strcpy`/`sprintf` ke varian aman) dan verifikasi pola biner MaleVis.\n"
+        "2. Lakukan *refactoring* pada modul *bug-prone* dan turunkan *SQALE technical debt* sebelum rilis.\n"
+        "3. Tindak lanjuti tiket prioritas mengacu pada domain riset arXiv yang dipetakan serta verifikasi elemen DOM WebSRC."
+    )
+    return fallback, retrieved, False
