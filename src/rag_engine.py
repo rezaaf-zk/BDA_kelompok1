@@ -1,9 +1,8 @@
 # src/rag_engine.py
-"""Unified RAG Engine (FAISS IndexFlatIP + MiniLM-L12-v2 + Gemini 3.5 Flash-Lite)."""
+"""Unified RAG Engine (Local FAISS IndexFlatIP + paraphrase-multilingual-MiniLM-L12-v2, Retrieval-Only & Deterministic Synthesis)."""
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,13 +14,6 @@ FAISS_INDEX_PATH = "rag_store/group_rag_faiss.index"
 CHUNKS_PATH = "rag_store/group_rag_chunks.parquet"
 MANIFEST_PATH = "rag_store/group_rag_manifest.json"
 EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-
-# Model utama: Gemini 3.5 Flash-Lite (sesuai spesifikasi API terbaru, tanpa parameter deprecated)
-DEFAULT_GEMINI_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
-    "gemini-3.1-flash-lite",
-]
 
 
 class RAGAssets:
@@ -113,117 +105,82 @@ def search_faiss(
     return results
 
 
-def _get_gemini_api_key() -> str:
-    try:
-        key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
-        if key:
-            return key
-    except Exception:
-        pass
-    return os.environ.get("GEMINI_API_KEY", "").strip()
-
-
-def _get_candidate_models() -> List[str]:
-    models: List[str] = []
-    try:
-        cfg = str(st.secrets.get("GEMINI_MODEL", "")).strip()
-        if cfg:
-            models.append(cfg)
-    except Exception:
-        pass
-    for m in DEFAULT_GEMINI_MODELS:
-        if m not in models:
-            models.append(m)
-    return models
-
-
-def _call_gemini(prompt: str) -> Tuple[Optional[str], str]:
-    api_key = _get_gemini_api_key()
-    if not api_key or "GANTI_DENGAN" in api_key:
-        return None, "GEMINI_API_KEY belum dikonfigurasi"
-
-    try:
-        from google import genai
-        client = genai.Client(api_key=api_key)
-    except Exception as exc:
-        return None, f"SDK google-genai error: {exc}"
-
-    last_err = ""
-    for model_name in _get_candidate_models():
-        try:
-            # Tidak menyertakan temperature/top_p/top_k karena deprecated pada Gemini 3.5+
-            resp = client.models.generate_content(model=model_name, contents=prompt)
-            text = (getattr(resp, "text", None) or "").strip()
-            if text:
-                return text, model_name
-        except Exception as exc:
-            last_err = f"{model_name}: {type(exc).__name__}"
-    return None, last_err or "Tidak ada model Gemini yang merespons"
+def _extract_session_highlights(session_context: str) -> List[str]:
+    """Ambil baris ringkasan utama dari laporan sesi audit 4 Panel aktif."""
+    if not session_context.strip():
+        return []
+    highlights: List[str] = []
+    keywords = (
+        "Composite Risk Index",
+        "Health Score",
+        "Status Rilis",
+        "Panel 1",
+        "Panel 2",
+        "Panel 3",
+        "Panel 4",
+    )
+    for raw_line in session_context.splitlines():
+        line = raw_line.strip()
+        if line.startswith("- ") and any(kw in line for kw in keywords):
+            highlights.append(line)
+        if len(highlights) >= 7:
+            break
+    return highlights
 
 
 def generate_rag_answer(
     query: str,
     retrieved: List[Dict[str, Any]],
     session_context: str = "",
-) -> Tuple[str, bool, str]:
-    """Hasilkan jawaban RAG berbasis bukti FAISS + konteks sesi 4 Panel aktif."""
-    context_blocks = [
-        f"[Sumber {item['rank']}] ({item['member']} · {item['modality']} · {item['source_type']} · sim={item['score']:.4f})\n{item['text']}"
-        for item in retrieved
+) -> str:
+    """Hasilkan jawaban terstruktur berbasis Local FAISS Retrieval-Only dan konteks sesi 4 Panel."""
+    lines: List[str] = [
+        f"**Hasil Pencarian Bukti FAISS** untuk: *{query.strip()}*",
     ]
-    faiss_ctx = "\n\n".join(context_blocks) if context_blocks else "(Tidak ada potongan FAISS yang cocok.)"
-    active_ctx = f"\n\nKonteks Sesi Analisis 4 Panel Aktif:\n{session_context}" if session_context.strip() else ""
 
-    prompt = (
-        "Kamu adalah asisten analitik Kelompok 1 BDA (Reza 09020624041, Rafli 09020624038, Fahmud 09030624071). "
-        "Jawab berdasarkan bukti FAISS dan konteks sesi aktif di bawah ini. "
-        "Kutip sumber dengan format [Sumber N] bila menggunakan bukti FAISS. "
-        "Jawab dalam Bahasa Indonesia yang jelas, ringkas, konkret, dan terstruktur.\n\n"
-        f"Bukti FAISS:\n{faiss_ctx}"
-        f"{active_ctx}\n\n"
-        f"Pertanyaan Pengguna: {query}\n\nJawaban:"
-    )
-
-    answer, info = _call_gemini(prompt)
-    if answer:
-        return answer, True, info
-
-    lines = [
-        f"**Mode Retrieval-Only** *(Gemini API tidak aktif: {info})*\n",
-        f"Pertanyaan: *{query}*",
-    ]
     if retrieved:
-        lines.append("\nBukti terdekat dari FAISS Kelompok 1:")
-        for item in retrieved[:4]:
-            snippet = item["text"][:300].replace("\n", " ")
+        lines.append(f"\nDitemukan **{len(retrieved)} potongan referensi** paling relevan:\n")
+        for item in retrieved:
+            snippet = item["text"][:400].replace("\n", " ").strip()
+            meta = " · ".join(
+                part for part in [
+                    item.get("member", ""),
+                    item.get("modality", ""),
+                    item.get("source_type", ""),
+                ] if part
+            )
             lines.append(
-                f"- **[Sumber {item['rank']}]** (`sim={item['score']:.4f}`, "
-                f"{item['member']} · {item['modality']}): {snippet}..."
+                f"- **[Sumber {item['rank']}]** (`sim={item['score']:.4f}` · {meta}): {snippet}"
+                f"{'...' if len(item['text']) > 400 else ''}"
             )
     else:
-        lines.append("\nBelum ada potongan referensi FAISS yang cocok. Coba ubah filter ke **Semua**.")
-    return "\n".join(lines), False, info
+        lines.append(
+            "\nBelum ada potongan referensi FAISS yang cocok dengan kata kunci dan filter saat ini. "
+            "Coba ubah filter **Anggota** atau **Modalitas** ke **Semua**, atau gunakan kata kunci yang lebih umum."
+        )
+
+    highlights = _extract_session_highlights(session_context)
+    if highlights:
+        lines.append("\n**Ringkasan Konteks Sesi Audit 4 Panel Aktif:**")
+        lines.extend(highlights)
+
+    return "\n".join(lines)
 
 
 def synthesize_fusion_report(
     assets: RAGAssets,
     composite: Dict[str, Any],
-) -> Tuple[str, List[Dict[str, Any]], bool, str]:
-    """Sintesis eksekutif otomatis untuk Penggabungan Akhir (Late Fusion 4 Pilar / 9 Model)."""
-    summary_lines = [
-        f"Composite Risk Index: {composite['composite_risk']:.2f}/100 | Health Score: {composite['health_score']:.2f}/100",
-        f"Status Rilis: {composite['verdict']}",
-        f"Panel 1 (Keamanan Kode & Biner, 35%): {composite['pillar_scores']['P1']:.2f}",
-        f"Panel 2 (Struktur & Technical Debt, 30%): {composite['pillar_scores']['P2']:.2f}",
-        f"Panel 3 (Triase Tiket & Riset, 20%): {composite['pillar_scores']['P3']:.2f}",
-        f"Panel 4 (Visual Web & DOM, 15%): {composite['pillar_scores']['P4']:.2f}",
-    ]
-    for row in composite.get("models_table", []):
-        summary_lines.append(
-            f"- {row['No']}. {row['Model']} ({row['Anggota']}): Prediksi={row['Prediksi']}, "
-            f"Confidence={row['Confidence']}, Risk={row['Risk (0-100)']}"
-        )
-    session_ctx = "\n".join(summary_lines)
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Sintesis deterministik terpadu untuk Penggabungan Akhir (Late Fusion 4 Pilar / 9 Model + FAISS)."""
+    p = composite["pillar_scores"]
+    pillar_meta = {
+        "P1": ("Panel 1 (Keamanan Kode & Biner — Reza & Rafli)", 35),
+        "P2": ("Panel 2 (Struktur Modul & Technical Debt — Rafli & Fahmud)", 30),
+        "P3": ("Panel 3 (Triase Tiket, Eskalasi & Riset — Fahmud, Rafli & Reza)", 20),
+        "P4": ("Panel 4 (Visual Web & Verifikasi DOM — Reza & Fahmud)", 15),
+    }
+    ordered_pillars = sorted(p.items(), key=lambda kv: kv[1], reverse=True)
+    highest_id, highest_score = ordered_pillars[0]
 
     rag_query = (
         "rekomendasi mitigasi kerentanan kode VDISC malware MaleVis bug-prone technical debt "
@@ -231,37 +188,66 @@ def synthesize_fusion_report(
     )
     retrieved = search_faiss(assets, rag_query, top_k=6) if assets.ready else []
 
-    prompt = (
-        "Kamu adalah Lead Software Quality & Security Architect untuk Kelompok 1 BDA. "
-        "Susun sintesis eksekutif singkat dalam 3 bagian bernomor: "
-        "(1) Diagnosis Lintas 4 Panel, (2) Keterkaitan Temuan Reza–Rafli–Fahmud, "
-        "dan (3) Tiga Prioritas Perbaikan Konkret berdasarkan hasil 9 model dan bukti FAISS berikut.\n\n"
-        f"Hasil Penggabungan 4 Panel (9 Model):\n{session_ctx}\n\n"
-        "Bukti Referensi FAISS:\n"
-        + "\n".join(f"[Sumber {r['rank']}] ({r['member']}): {r['text'][:320]}" for r in retrieved)
-    )
+    pillar_lines = [
+        f"- **{pillar_meta[pid][0]}** (bobot {pillar_meta[pid][1]}%): skor risiko **{float(score):.2f}/100**"
+        for pid, score in [("P1", p["P1"]), ("P2", p["P2"]), ("P3", p["P3"]), ("P4", p["P4"])]
+    ]
 
-    answer, info = _call_gemini(prompt)
-    if answer:
-        return answer, retrieved, True, info
+    model_lines = []
+    for row in composite.get("models_table", []):
+        model_lines.append(
+            f"- **Model {row['No']} · {row['Model']}** ({row['Anggota']}): "
+            f"`{row['Prediksi']}` (Confidence `{row['Confidence']}`, Risk `{float(row['Risk (0-100)']):.2f}/100`)"
+        )
 
-    p = composite["pillar_scores"]
-    highest = max(p.items(), key=lambda kv: kv[1])
-    pillar_names = {
-        "P1": "Panel 1 (Keamanan Kode & Biner — Reza & Rafli)",
-        "P2": "Panel 2 (Struktur Modul & Technical Debt — Rafli & Fahmud)",
-        "P3": "Panel 3 (Triase Tiket, Eskalasi & Riset — Fahmud, Rafli & Reza)",
-        "P4": "Panel 4 (Visual Web & Verifikasi DOM — Reza & Fahmud)",
+    mitigation_map = {
+        "P1": (
+            f"**Keamanan Kode & Biner ({p['P1']:.2f}/100):** Audit fungsi C/C++ berisiko memori "
+            "(ganti `strcpy`/`sprintf` ke varian terbatas seperti `strncpy`/`snprintf`) dan verifikasi ulang "
+            "pola byte-plot biner pada klasifikasi MaleVis."
+        ),
+        "P2": (
+            f"**Struktur Modul & Technical Debt ({p['P2']:.2f}/100):** Prioritaskan *refactoring* pada modul "
+            "*bug-prone* (turunkan `WMC`/`CBO`/kompleksitas siklomatik) serta kurangi pelanggaran *critical* "
+            "dan *SQALE technical debt* sebelum rilis."
+        ),
+        "P3": (
+            f"**Triase Tiket, Eskalasi & Riset ({p['P3']:.2f}/100):** Eskalasikan tiket kategori *bug* prioritas tinggi, "
+            "lengkapi rencana perbaikan mengacu pada domain riset arXiv yang dipetakan."
+        ),
+        "P4": (
+            f"**Visual Web & Verifikasi DOM ({p['P4']:.2f}/100):** Pastikan kesesuaian tampilan antarmuka "
+            "dengan domain target serta validasi elemen HTML/DOM penting melalui hasil tanya-jawab WebSRC."
+        ),
     }
-    fallback = (
-        f"#### Sintesis Deterministik Terpadu *(Fallback: {info})*\n\n"
-        f"**1. Ringkasan Eksekutif:** Sistem mencatat **Composite Risk Index {composite['composite_risk']:.2f}/100** "
-        f"(**Health Score {composite['health_score']:.2f}/100**) dengan status **{composite['verdict']}**.\n\n"
-        f"**2. Titik Risiko Tertinggi:** Kontribusi risiko terbesar berasal dari **{pillar_names[highest[0]]}** "
-        f"dengan skor **{highest[1]:.2f}/100**.\n\n"
-        "**3. Prioritas Mitigasi:**\n"
-        "1. Audit fungsi C/C++ berisiko memori (ganti `strcpy`/`sprintf` ke varian aman) dan verifikasi pola biner MaleVis.\n"
-        "2. Lakukan *refactoring* pada modul *bug-prone* dan turunkan *SQALE technical debt* sebelum rilis.\n"
-        "3. Tindak lanjuti tiket prioritas mengacu pada domain riset arXiv serta verifikasi elemen DOM WebSRC."
-    )
-    return fallback, retrieved, False, info
+    priority_lines = [
+        f"{idx}. {mitigation_map[pid]}"
+        for idx, (pid, _) in enumerate(ordered_pillars, start=1)
+    ]
+
+    sections = [
+        "#### Sintesis Rekomendasi Terpadu (FAISS + Rule-Based)",
+        (
+            f"**1. Ringkasan Eksekutif:** Sistem mencatat **Composite Risk Index {composite['composite_risk']:.2f}/100** "
+            f"(**Health Score {composite['health_score']:.2f}/100**) dengan status **{composite['verdict']}** "
+            f"dari bobot 4 pilar (**35% / 30% / 20% / 15%**). "
+            f"Kontribusi risiko tertinggi berada pada **{pillar_meta[highest_id][0]}** "
+            f"dengan skor **{highest_score:.2f}/100**."
+        ),
+        "**2. Diagnosis Lintas 4 Pilar & 9 Model:**\n"
+        + "\n".join(pillar_lines)
+        + ("\n\n" + "\n".join(model_lines) if model_lines else ""),
+        "**3. Prioritas Aksi Mitigasi (Diurutkan dari Risiko Tertinggi):**\n" + "\n".join(priority_lines),
+    ]
+
+    if retrieved:
+        ref_lines = []
+        for item in retrieved[:3]:
+            snippet = item["text"][:220].replace("\n", " ").strip()
+            ref_lines.append(
+                f"- **[Sumber {item['rank']}]** ({item['member']} · {item['modality']} · `sim={item['score']:.4f}`): "
+                f"{snippet}{'...' if len(item['text']) > 220 else ''}"
+            )
+        sections.append("**4. Rujukan Bukti Mitigasi dari FAISS:**\n" + "\n".join(ref_lines))
+
+    return "\n\n".join(sections), retrieved

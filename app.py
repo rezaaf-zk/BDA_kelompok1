@@ -3,7 +3,7 @@
 Audit Terpadu 9 Model — Kelompok 1 BDA (Reza · Rafli · Fahmud)
 - Strict Sequential Gating: Panel 2 terkunci sebelum Panel 1 selesai, dst. (P1 -> P2 -> P3 -> P4)
 - 4 Panel Analisis Gabungan (1 Input -> 2 s.d. 3 Model Paralel, 9/9 Model Terpakai)
-- Penggabungan Akhir (Late Fusion 4 Pilar + Sintesis Gemini 3.5 Flash-Lite) LANGSUNG MUNCUL di halaman utama
+- Penggabungan Akhir (Late Fusion 4 Pilar + Sintesis Rekomendasi Terpadu FAISS + Rule-Based) LANGSUNG MUNCUL di halaman utama
 - UI Monokrom Editorial (Anti-AI-Slop, tanpa warna stabilo di belakang teks)
 - Akses langsung tanpa auth login
 """
@@ -59,7 +59,6 @@ def _init_state() -> None:
     st.session_state.setdefault("active_panel", "P1")
     st.session_state.setdefault("rag_synthesis", "")
     st.session_state.setdefault("rag_citations", [])
-    st.session_state.setdefault("rag_model_used", "")
     st.session_state.setdefault("rag_auto_key", "")
     st.session_state.setdefault("chat_messages", [])
     st.session_state.setdefault("p1_code_input", SAMPLE_CODE_VULN)
@@ -89,7 +88,6 @@ def _clear_downstream(from_panel: str) -> None:
         st.session_state["panel_results"].pop(pid, None)
     st.session_state["rag_synthesis"] = ""
     st.session_state["rag_citations"] = []
-    st.session_state["rag_model_used"] = ""
     st.session_state["rag_auto_key"] = ""
 
 
@@ -118,15 +116,14 @@ def _render_model_card(m: dict) -> None:
 
 
 def _ensure_auto_rag_synthesis(comp: dict) -> None:
-    """Jalankan sintesis RAG Gemini 3.5 Flash-Lite otomatis begitu 4/4 panel selesai."""
+    """Jalankan sintesis deterministik terpadu (FAISS + Rule-Based) otomatis begitu 4/4 panel selesai."""
     cache_key = f"{comp['completed_models']}|{comp['composite_risk']}|{comp['pillar_scores']}"
     if comp["completed_panels"] == 4 and st.session_state["rag_auto_key"] != cache_key:
-        with st.spinner("Menyusun sintesis otomatis (FAISS + Gemini 3.5 Flash-Lite)..."):
+        with st.spinner("Menyusun sintesis rekomendasi terpadu (FAISS + Rule-Based)..."):
             rag_assets = load_rag_assets()
-            syn_text, syn_cits, used_llm, model_info = synthesize_fusion_report(rag_assets, comp)
+            syn_text, syn_cits = synthesize_fusion_report(rag_assets, comp)
             st.session_state["rag_synthesis"] = syn_text
             st.session_state["rag_citations"] = syn_cits
-            st.session_state["rag_model_used"] = model_info if used_llm else f"Fallback ({model_info})"
             st.session_state["rag_auto_key"] = cache_key
 
 
@@ -210,14 +207,13 @@ def _render_live_final_fusion(results: dict) -> None:
     if comp["completed_panels"] < 4:
         st.caption(
             f"Progres saat ini {comp['completed_panels']}/4 panel ({comp['completed_models']}/9 model). "
-            "Selesaikan hingga Panel 4 agar sintesis otomatis Gemini 3.5 Flash-Lite & ekspor penuh aktif."
+            "Selesaikan hingga Panel 4 agar sintesis rekomendasi terpadu & ekspor penuh aktif."
         )
     else:
         st.markdown("<hr class='bda-divider' />", unsafe_allow_html=True)
         h_left, h_right = st.columns([3, 1])
         with h_left:
-            model_tag = st.session_state.get("rag_model_used", "gemini-3.5-flash-lite")
-            st.markdown(f"### Sintesis & Rekomendasi AI {badge(model_tag, 'navy')}", unsafe_allow_html=True)
+            st.markdown(f"### Sintesis Rekomendasi Terpadu {badge('FAISS + Rule-Based', 'navy')}", unsafe_allow_html=True)
         with h_right:
             if st.button("Perbarui Sintesis", use_container_width=True):
                 st.session_state["rag_auto_key"] = ""
@@ -342,7 +338,7 @@ with st.sidebar:
 tab_fusion, tab_spark, tab_rag = st.tabs([
     "Audit Gabungan 4 Panel (9/9 Model)",
     "PySpark Unified Analytics (9 Dataset)",
-    "Unified RAG Assistant (Gemini 3.5 Flash-Lite)",
+    "Unified RAG Search (FAISS + MiniLM-L12-v2)",
 ])
 
 # -----------------------------------------------------------------------------
@@ -628,10 +624,10 @@ with tab_spark:
 
 
 # -----------------------------------------------------------------------------
-# TAB 3: UNIFIED RAG ASSISTANT (FAISS + GEMINI 3.5 FLASH-LITE)
+# TAB 3: UNIFIED RAG SEARCH (LOCAL FAISS + MINILM-L12-V2)
 # -----------------------------------------------------------------------------
 with tab_rag:
-    st.markdown("## Unified RAG Assistant (FAISS + Gemini 3.5 Flash-Lite)")
+    st.markdown("## Unified RAG Search (FAISS + MiniLM-L12-v2)")
     rag_assets = load_rag_assets()
 
     f1, f2, f3 = st.columns([2, 2, 1])
@@ -647,7 +643,7 @@ with tab_rag:
     else:
         st.caption(
             f"Indeks FAISS aktif: **{rag_assets.total_chunks:,} chunks** · "
-            f"LLM utama: `gemini-3.5-flash-lite` · "
+            f"Mode: `Local FAISS Retrieval-Only` · "
             f"Embedding: `{rag_assets.manifest.get('embedding_model', 'MiniLM-L12-v2')}`"
         )
 
@@ -673,13 +669,11 @@ with tab_rag:
                 comp_now = compute_composite_fusion(st.session_state["panel_results"])
                 active_session_ctx = build_markdown_report(comp_now)
 
-            with st.spinner("Mencari bukti di FAISS & menghasilkan jawaban (Gemini 3.5 Flash-Lite)..."):
+            with st.spinner("Mencari bukti relevan di indeks FAISS..."):
                 hits = search_faiss(rag_assets, user_q, top_k=top_k, filter_member=f_member, filter_modality=f_mod)
-                ans, used_llm, model_info = generate_rag_answer(user_q, hits, session_context=active_session_ctx)
+                ans = generate_rag_answer(user_q, hits, session_context=active_session_ctx)
 
             with st.chat_message("assistant"):
-                if used_llm:
-                    st.caption(f"Dijawab oleh `{model_info}`")
                 st.markdown(ans)
                 if hits:
                     with st.expander(f"Sumber FAISS ({len(hits)} chunk)"):

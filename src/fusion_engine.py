@@ -746,7 +746,7 @@ def build_markdown_report(composite: Dict[str, Any], rag_synthesis: str = "") ->
             f"{r['Prediksi']} | {r['Confidence']} | {r['Risk (0-100)']:.2f} | {r['Mode']} |"
         )
     if rag_synthesis.strip():
-        lines.extend(["", "## Sintesis & Rekomendasi AI (Unified RAG)", rag_synthesis])
+        lines.extend(["", "## Sintesis Rekomendasi Terpadu (FAISS + Rule-Based)", rag_synthesis])
     return "\n".join(lines) + "\n"
 
 

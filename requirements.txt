@@ -11,6 +11,5 @@ pillow
 faiss-cpu
 transformers
 sentence-transformers
-google-genai
 gdown
 beautifulsoup4
